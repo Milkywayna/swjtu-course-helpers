@@ -1,0 +1,106 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>DeepSeek 划词 · 本地验证</title>
+<style>body{font:16px/1.7 system-ui;max-width:960px;margin:30px auto}iframe{width:940px;height:280px;border:1px solid #ccd}.ok{color:green}.fail{color:crimson}</style>
+<h1>DeepSeek 划词 · 本地验证</h1><p>使用当前页面已核对的输入控件结构；GM 存储和打开标签页均为替身，不发送到真实服务。</p>
+<button id="run">运行验证</button><p id="summary">等待运行</p><ol id="results"></ol><div id="fixture"></div>
+<script>
+const assert = (v, msg) => { if (!v) throw Error(msg); };
+const id = '01234567-89ab-cdef-0123-456789abcdef';
+const prefix = 'lses-deepseek-query-';
+let source;
+async function setup(options = {}) {
+  source ||= await (await fetch('/lses-deepseek-selection.user.js')).text();
+  const frame = document.createElement('iframe'); frame.src = '/deepseek-tests#fixture';
+  await new Promise(resolve => { frame.onload = resolve; document.querySelector('#fixture').replaceChildren(frame); });
+  const win = frame.contentWindow, doc = frame.contentDocument;
+  win.sessionStorage.removeItem('lses-deepseek-pending');
+  win.history.replaceState(null, '', '/deepseek-tests' + (options.noTask ? '' : '#lses-query=' + id));
+  doc.body.innerHTML = '';
+  const e = { win, doc, now: 1000, timers: [], sent: [], opens: [], searchClicks: 0 };
+  e.store = new Map([[prefix + id, { text: '实验室通风', createdAt: options.expired ? -700000 : e.now }]]);
+  win.GM_getValue = (key, fallback) => e.store.has(key) ? e.store.get(key) : fallback;
+  win.GM_setValue = (key, value) => e.store.set(key, value);
+  win.GM_deleteValue = key => e.store.delete(key);
+  win.GM_listValues = () => [...e.store.keys()];
+  win.GM_openInTab = url => { e.opens.push(url); return {}; };
+  win.Date.now = () => e.now;
+  win.setInterval = callback => { e.timers.push(callback); return e.timers.length; };
+  win.clearInterval = index => { e.timers[index - 1] = null; };
+  e.advance = ms => { e.now += ms; e.timers.slice().forEach(fn => fn?.()); };
+  e.cycle = () => { for (let i = 0; i < 5; i++) e.advance(500); };
+  e.composer = () => {
+    const wrapper = doc.createElement('main');
+    wrapper.innerHTML = '<div><textarea placeholder="给 DeepSeek 发送消息 "></textarea></div><div tabindex="0" aria-pressed="false">智能搜索</div><div role="button" class="ds-button--primary ds-button--circle ds-button--disabled">发送</div>';
+    doc.body.appendChild(wrapper); e.input = wrapper.querySelector('textarea');
+    e.input.value = options.draft || '';
+    const search = wrapper.querySelector('[aria-pressed]'), send = wrapper.querySelector('[role="button"]');
+    search.onclick = () => { e.searchClicks++; if (!options.searchStuck) search.setAttribute('aria-pressed', 'true'); };
+    if (options.noSearch) search.remove();
+    e.input.oninput = () => { if (!options.disabled) send.classList.remove('ds-button--disabled'); };
+    send.onclick = () => { e.sent.push(e.input.value); if (!options.sendStuck) e.input.value = ''; };
+  };
+  if (!options.login) e.composer();
+  const script = doc.createElement('script');
+  // 只替换主机判定，使原脚本在本地夹具中测试接收端。
+  script.textContent = source.replace("location.hostname === 'chat.deepseek.com'", 'true');
+  doc.body.appendChild(script);
+  e.status = () => doc.querySelector('#lses-deepseek-panel')?.textContent || '';
+  return e;
+}
+const cases = [
+  ['自动填入、开启智能搜索且只发送一次', async () => {
+    const e = await setup(); e.cycle(); e.cycle();
+    assert(e.sent.length === 1 && e.sent[0].endsWith('实验室通风'), '应发送一次准确选中文字');
+    assert(e.searchClicks === 1 && e.status().includes('已发送'), '应开启搜索并确认输入框清空');
+    assert(!e.store.has(prefix + id) && !e.win.sessionStorage.getItem('lses-deepseek-pending'), '发送后删除待处理内容');
+  }],
+  ['已登录普通标签页不处理其他任务', async () => {
+    const e = await setup({ noTask: true }); e.cycle(); assert(e.sent.length === 0 && !e.status(), '无任务号的标签页不得发送');
+  }],
+  ['未登录等待，出现输入框后继续', async () => {
+    const e = await setup({ login: true }); e.advance(10000); assert(!e.sent.length, '登录前不得发送');
+    assert(e.win.sessionStorage.getItem('lses-deepseek-pending') === id, '登录过程应保留本标签页任务');
+    e.composer(); e.cycle(); assert(e.sent.length === 1, '登录后应自动继续');
+  }],
+  ['保留已有草稿', async () => {
+    const e = await setup({ draft: '用户已有草稿' }); e.cycle();
+    assert(e.input.value === '用户已有草稿' && !e.sent.length, '不得覆盖已有输入');
+  }],
+  ['用户修改填入内容时取消自动发送', async () => {
+    const e = await setup(); e.advance(500); e.input.value += '补充'; e.cycle();
+    assert(!e.sent.length && e.status().includes('已取消'), '用户编辑后不得发送旧任务');
+  }],
+  ['取消按钮删除任务并停止', async () => {
+    const e = await setup(); e.doc.querySelector('#lses-deepseek-panel button').click(); e.cycle();
+    assert(!e.sent.length && !e.store.has(prefix + id), '取消后不得发送');
+  }],
+  ['界面缺少搜索开关时保留已填文字并提示', async () => {
+    const e = await setup({ noSearch: true }); e.cycle();
+    assert(!e.sent.length && e.input.value.includes('实验室通风') && e.status().includes('手动发送'), '改版时应可手动继续');
+  }],
+  ['搜索开关无响应只点击一次', async () => {
+    const e = await setup({ searchStuck: true }); e.cycle(); e.advance(6000); e.cycle();
+    assert(e.searchClicks === 1 && !e.sent.length && e.status().includes('未能开启'), '不得反复切换搜索');
+  }],
+  ['发送结果不明时不重复提交', async () => {
+    const e = await setup({ sendStuck: true }); e.cycle(); e.advance(16000); e.cycle();
+    assert(e.sent.length === 1 && e.status().includes('未确认'), '不得重复发送');
+  }],
+  ['过期查询删除且不发送', async () => {
+    const e = await setup({ expired: true }); e.cycle(); assert(!e.sent.length && !e.store.has(prefix + id), '过期内容应清理');
+  }],
+  ['发送按钮持续不可用时到期停止', async () => {
+    const e = await setup({ disabled: true }); e.cycle(); e.advance(600001);
+    assert(!e.sent.length && e.status().includes('过期'), '不可用时不得强制点击');
+  }],
+];
+document.querySelector('#run').onclick = async () => {
+  document.querySelector('#run').disabled = true; document.querySelector('#results').replaceChildren(); let passed = 0;
+  for (const [name, test] of cases) {
+    const li = document.createElement('li');
+    try { await test(); passed++; li.className = 'ok'; li.textContent = '通过：' + name; }
+    catch (error) { li.className = 'fail'; li.textContent = '失败：' + name + ' — ' + error.message; }
+    document.querySelector('#results').appendChild(li);
+  }
+  document.querySelector('#summary').textContent = `${passed}/${cases.length} 项通过`; document.querySelector('#run').disabled = false;
+};
+</script></html>

@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>课程自动续播 · 本地验证</title>
+<style>body{font:16px/1.7 system-ui;max-width:960px;margin:36px auto;color:#223}iframe{width:940px;height:330px;border:1px solid #ddd}li{margin:8px 0}.ok{color:#087040}.fail{color:#bb2222}</style>
+<h1>课程自动续播 · 本地验证</h1>
+<p>使用实际 DOM、浏览器事件和可控的媒体替身。不会访问学校平台或写入学习记录。</p>
+<button id="run">运行验证</button>
+<p id="summary">等待运行</p>
+<ol id="results"></ol><div id="fixture"></div>
+<script>
+const assert = (condition, message) => { if (!condition) throw new Error(message); };
+const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+
+async function setup(quick = false, restored = {}) {
+  const frame = document.createElement('iframe');
+  frame.src = '/tests#fixture';
+  await new Promise(resolve => {
+    frame.onload = resolve;
+    document.querySelector('#fixture').replaceChildren(frame);
+  });
+  const doc = frame.contentDocument, win = frame.contentWindow;
+  win.sessionStorage.removeItem('lses-autoplay-run-v1');
+  if (quick) win.sessionStorage.setItem('lses-autoplay-run-v1', JSON.stringify({ mode: 'all', phase: 'player', title: '测试课程', strategy: 'seek', ...restored }));
+  // pathname 与真实课程一致；只是同源测试文档，不请求学校 URL。
+  win.history.replaceState(null, '', '/lab-study-front/coursePlayer?periodId=test');
+  doc.body.innerHTML = '<ul class="chapter"><li class="chapterRow"><ul class="classBox">' +
+    [0, 1, 2, 3].map(i => `<li class="classItem"><p class="chapteritem_title ${i === 0 ? 'chapterfinshed chapteractive' : ''}">课时 ${i}</p><button class="studybtn">${i === 0 ? '再次学习' : '开始学习'}</button></li>`).join('') +
+    '</ul></li></ul><div id="J_prismPlayer"></div>';
+  const env = { win, doc, clicks: [], seeks: [], now: 0, timers: [], playCalls: 0, rejectPlay: false, loadStuck: false, allowSeek: true };
+  win.Date.now = () => env.now;
+  win.setInterval = callback => { env.timers.push(callback); return env.timers.length; };
+  win.clearInterval = id => { env.timers[id - 1] = null; };
+  env.advance = async ms => { env.now += ms; for (const callback of env.timers) callback?.(); await flush(); };
+  env.makeVideo = () => {
+    const video = doc.createElement('video');
+    const state = { paused: true, ended: false, readyState: 4, error: null, duration: 600 };
+    for (const name of Object.keys(state)) Object.defineProperty(video, name, { get: () => state[name] });
+    let currentTime = 0;
+    Object.defineProperty(video, 'currentTime', { get: () => currentTime, set: value => { env.seeks.push(value); currentTime = value; } });
+    Object.defineProperty(video, 'seekable', { get: () => ({ length: env.allowSeek ? 1 : 0, start: () => 0, end: () => 600 }) });
+    video.play = () => {
+      env.playCalls++;
+      if (env.rejectPlay) return Promise.reject(new DOMException('blocked', 'NotAllowedError'));
+      state.paused = false; state.ended = false; currentTime += 1; return Promise.resolve();
+    };
+    video.pause = () => { state.paused = true; };
+    video.finish = () => { state.ended = true; state.paused = true; video.dispatchEvent(new win.Event('ended')); };
+    doc.querySelector('#J_prismPlayer').replaceChildren(video);
+    env.video = video;
+    return video;
+  };
+  env.select = index => {
+    doc.querySelectorAll('.chapteractive').forEach(e => e.classList.remove('chapteractive'));
+    doc.querySelectorAll('.chapteritem_title')[index].classList.add('chapteractive');
+    if (!env.loadStuck) env.makeVideo();
+  };
+  doc.querySelectorAll('.studybtn').forEach((button, i) => button.onclick = () => { env.clicks.push(i); env.select(i); });
+  env.modal = text => {
+    const modal = doc.createElement('div'); modal.className = 'ivu-modal-content';
+    const label = doc.createElement('p'); label.textContent = text; modal.appendChild(label);
+    for (const title of text.includes('请求错误') ? ['确定'] : ['确定', '取消']) { const b = doc.createElement('button'); b.textContent = title; b.onclick = () => modal.remove(); modal.appendChild(b); }
+    doc.body.appendChild(modal); return modal;
+  };
+  env.start = async () => { doc.querySelector('[data-start]').click(); await env.advance(750); };
+  env.status = () => doc.querySelector('[data-status]').textContent;
+  env.makeVideo();
+  await new Promise((resolve, reject) => { const script = doc.createElement('script'); script.src = '/lses-autoplay.user.js'; script.onload = resolve; script.onerror = reject; doc.body.appendChild(script); });
+  return env;
+}
+
+const cases = [
+  ['跳过已完成课时并自动设为 2 倍速', async e => {
+    await e.start(); assert(e.clicks.join() === '1', '应从第一节未完成课时开始');
+    assert(e.video.playbackRate === 2 && !e.video.paused, '应以2倍速播放');
+  }],
+  ['ended 延迟切课，重复结束事件不连跳', async e => {
+    await e.start(); e.video.finish(); e.video.dispatchEvent(new e.win.Event('ended'));
+    e.modal('视频已经播放完毕，请选择其他视频!');
+    await e.advance(2499); assert(e.clicks.length === 1, '延迟内不切课');
+    await e.advance(1); await e.advance(750);
+    assert(e.clicks.join() === '1,2', '应只切到下一节一次');
+    assert(e.video.playbackRate === 2 && !e.video.paused, '新播放器应恢复2倍速和播放');
+  }],
+  ['停止会取消待执行切课并暂停', async e => {
+    await e.start(); e.video.finish(); e.doc.querySelector('[data-stop]').click();
+    await e.advance(10000); assert(e.clicks.join() === '1' && e.video.paused, '停止后不得继续切课');
+  }],
+  ['请求错误保留原模式，等待恢复且不切下一节', async e => {
+    await e.start(); e.video.finish(); const modal = e.modal('系统提示 请求错误');
+    await e.advance(3000); assert(modal.isConnected, '不得自动关闭错误');
+    const saved = JSON.parse(e.win.sessionStorage.getItem('lses-autoplay-run-v1'));
+    assert(e.clicks.join() === '1' && e.status().includes('恢复'), '错误后应等待恢复，不得直接切课');
+    assert(saved.mode === 'current' && saved.strategy === 'play' && saved.retryCount === 1, '应保留本门课模式');
+    e.doc.querySelector('[data-stop]').click();
+    await e.advance(10000);
+    assert(!e.win.sessionStorage.getItem('lses-autoplay-run-v1') && e.clicks.join() === '1', '停止应取消恢复');
+  }],
+  ['手动切课取消上一节的待执行操作', async e => {
+    await e.start(); e.video.finish(); e.select(3); await e.advance(3000);
+    assert(e.clicks.join() === '1', '不应被上一个ended抢回课时');
+    assert(e.video.playbackRate === 2, '手动选择的新课时也应恢复倍速');
+  }],
+  ['自动播放被浏览器阻止时停止并说明', async e => {
+    e.rejectPlay = true; await e.start(); await flush();
+    assert(e.status().includes('浏览器阻止自动播放'), '应报告autoplay限制');
+    assert(!e.doc.querySelector('[data-start]').disabled, '应允许再次启动');
+  }],
+  ['课时加载超时不连续点击目录', async e => {
+    e.loadStuck = true; await e.start(); await e.advance(30001);
+    assert(e.clicks.join() === '1' && e.status().includes('超时'), '加载失败应停止');
+  }],
+  ['全部顺序播完后停止，不虚报平台完成', async e => {
+    await e.start(); for (let i = 1; i <= 3; i++) { e.video.finish(); await e.advance(3000); await e.advance(750); }
+    assert(e.clicks.join() === '1,2,3', '每节应按顺序播放一次');
+    assert(e.status().includes('核对平台完成记录'), '结束应提示核对服务器状态');
+    assert(e.doc.querySelector('[data-stop]').disabled, '最后一节后应停止');
+  }],
+  ['中途手动暂停后不会强制抢播', async e => {
+    await e.start(); e.video.pause(); const count = e.playCalls; await e.advance(1000);
+    assert(e.video.paused && e.playCalls === count, '应保留用户手动暂停');
+  }],
+  ['初始重学提示只取消，随后选择未完成课时', async e => {
+    const dialog = e.modal('视频已经学习完，是否重新学习!'); await e.start();
+    assert(!dialog.isConnected && e.clicks.join() === '1', '应取消重学并选第一节未完成课时');
+  }],
+  ['启动时已有请求错误，也按所选模式安排恢复', async e => {
+    const dialog = e.modal('请求错误'); await e.start();
+    assert(dialog.isConnected && e.clicks.length === 0 && e.status().includes('恢复'), '应等待恢复而非在弹窗背后切课');
+  }],
+  ['正常续播模式始终不主动跳过视频', async e => {
+    await e.start(); await e.advance(60000); assert(e.seeks.length === 0, '正常模式不得跳转进度');
+  }],
+  ['登录错误不会被请求错误恢复规则吞掉', async e => {
+    await e.start(); e.modal('请求错误'); const login = e.modal('登录失效，请重新登录'); await e.advance(750);
+    assert(login.isConnected && e.status().includes('停止'), '其他错误必须保留并停止');
+    assert(!e.win.sessionStorage.getItem('lses-autoplay-run-v1'), '必须取消自动恢复状态');
+  }],
+  ['个人中心和考试页面隐藏面板，取消待恢复且不点击入口', async e => {
+    await e.start(); e.modal('请求错误'); await e.advance(750);
+    e.win.history.replaceState(null, '', '/lab-study-front/person'); await e.advance(10000);
+    assert(e.doc.querySelector('#lses-autoplay-panel').hidden, '个人中心必须隐藏课程面板');
+    assert(!e.win.sessionStorage.getItem('lses-autoplay-run-v1'), '离开课程页面应取消恢复');
+    e.win.history.replaceState(null, '', '/lab-study-front/exam');
+    e.doc.querySelector('[data-quick]').click(); await e.advance(10000);
+    assert(e.clicks.join() === '1' && e.doc.querySelector('#lses-autoplay-panel').hidden, '考试页不得启动课程操作');
+  }],
+];
+
+const quickCases = [
+  ['快速模式请求错误保留 seek 策略，单个弹窗只安排一次恢复', async e => {
+    await e.advance(750); e.modal('请求错误'); await e.advance(750);
+    const saved = JSON.parse(e.win.sessionStorage.getItem('lses-autoplay-run-v1'));
+    assert(saved.mode === 'all' && saved.strategy === 'seek' && saved.phase === 'catalog', '恢复必须保留全部课程快速模式');
+    assert(saved.recoverAt - e.now === 5000 && saved.retryCount === 1, '首次应等待5秒');
+    await e.advance(750); assert(JSON.parse(e.win.sessionStorage.getItem('lses-autoplay-run-v1')).retryCount === 1, '一个弹窗不得重复计数');
+    e.doc.querySelector('[data-stop]').click();
+  }],
+  ['跨页面重复报错延长等待，最多每60秒恢复一次', async e => {
+    await e.advance(750); e.modal('请求错误'); await e.advance(750);
+    const saved = JSON.parse(e.win.sessionStorage.getItem('lses-autoplay-run-v1'));
+    assert(saved.retryCount === 4 && saved.recoverAt - e.now === 60000, '第四次及以后应间隔60秒');
+    e.doc.querySelector('[data-stop]').click();
+  }, { retryCount: 3 }],
+  ['快速模式等待初始化后只跳转一次', async e => {
+    await e.advance(4999); assert(e.seeks.length === 0, '预热阶段不得跳转');
+    await e.advance(1); assert(e.seeks.join() === '598.5', '应跳到结束前1.5秒');
+    await e.advance(1000); assert(e.seeks.length === 1, '同一课时不得重复跳转');
+  }],
+  ['快速模式停止后取消尚未执行的跳转', async e => {
+    await e.advance(750); e.doc.querySelector('[data-stop]').click(); await e.advance(10000);
+    assert(e.seeks.length === 0, '停止后不得再跳转');
+  }],
+  ['快速模式保留手动暂停，恢复后继续', async e => {
+    await e.advance(750); e.video.pause(); await e.advance(10000); assert(e.seeks.length === 0, '暂停时不得跳转');
+    await e.video.play(); await e.advance(750); assert(e.seeks.length === 1, '恢复后应执行快速模式');
+  }],
+  ['不支持跳到末尾时停止，不反复绕过限制', async e => {
+    e.allowSeek = false; await e.advance(750); await e.advance(5000);
+    assert(e.seeks.length === 0 && e.status().includes('不支持跳到末尾'), '不可跳转时应停止');
+  }],
+  ['跳转后未触发结束则超时停止', async e => {
+    await e.advance(750); await e.advance(5000); await e.advance(30001);
+    assert(e.seeks.length === 1 && e.status().includes('未正常结束'), '不得无限重复跳转');
+  }],
+  ['手动换课会重置快速模式预热状态', async e => {
+    await e.advance(750); await e.advance(4000); e.select(3); await e.advance(1000);
+    assert(e.seeks.length === 0, '新课时不能继承旧课时到期操作');
+    await e.advance(5000); assert(e.seeks.length === 1, '新课时初始化后应正常跳转');
+  }],
+  ['运行超过30秒后，下一节加载仍拥有独立等待期限', async e => {
+    await e.advance(31000); e.loadStuck = true; e.video.finish(); await e.advance(3000);
+    e.doc.querySelector('#J_prismPlayer').replaceChildren();
+    await e.advance(750);
+    assert(!e.status().includes('超时'), '不得使用进入播放器时已过期的期限');
+    assert(!e.doc.querySelector('[data-stop]').disabled, '下一节尚在等待期限内应保持运行');
+    e.makeVideo(); await e.advance(750);
+    assert(e.video.playbackRate === 2 && !e.video.paused, '新课时加载后应恢复播放');
+  }],
+  ['后续课时真正加载超时时按本节的期限停止', async e => {
+    await e.advance(31000); e.loadStuck = true; e.video.finish(); await e.advance(3000);
+    e.doc.querySelector('#J_prismPlayer').replaceChildren();
+    await e.advance(30001);
+    assert(e.status().startsWith('课时加载超时'), '应报告当前课时超时，而非初次进入播放器的超时');
+    assert(e.doc.querySelector('[data-stop]').disabled, '真正加载超时后应停止');
+  }],
+];
+
+async function crossCourseTest(refuseProgress, quick = false, errorOnce = false, current = false) {
+  sessionStorage.removeItem('lses-autoplay-run-v1');
+  sessionStorage.setItem('lses-test-state', JSON.stringify({ done: [false, false], clicks: [], seekCount: 0, refuseProgress, quick, errorOnce }));
+  const frame = document.createElement('iframe'); frame.src = current ? '/lab-study-front/coursePlayer?periodId=0' : '/lab-study-front/course';
+  await new Promise(resolve => { frame.onload = resolve; document.querySelector('#fixture').replaceChildren(frame); });
+  frame.contentDocument.querySelector(current ? '[data-start]' : quick ? '[data-quick]' : '[data-all]').click();
+  const deadline = Date.now() + 40000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const text = frame.contentDocument?.querySelector('[data-status]')?.textContent || '';
+    if ((current && text.includes('剩余课时已依次播完')) || (refuseProgress && text.includes('尚未被平台确认')) || (!current && !refuseProgress && text.includes('全部课程均已被平台标记完成'))) {
+      const state = JSON.parse(sessionStorage.getItem('lses-test-state'));
+      assert(state.clicks.join() === (current ? '' : errorOnce ? '0,0,1' : refuseProgress ? '0' : '0,1'), '应按范围进入未完成的课程，错误后重新读取目录');
+      assert(state.seekCount === (quick ? (errorOnce ? 3 : refuseProgress ? 1 : 2) : 0), '快速模式必须跨页面保留，普通模式不得跳转');
+      if (errorOnce) {
+        assert(state.errors === 1 && state.restoredStrategy === (quick ? 'seek' : 'play'), '必须真正发生一次错误并以原策略恢复');
+        assert(state.restoredMode === (current ? 'current' : 'all'), '恢复范围应保持不变');
+      }
+      if (current) assert(state.done[0] && !state.done[1], '单课模式不得扩展到全部课程');
+      assert(!sessionStorage.getItem('lses-autoplay-run-v1'), '完成或失败后应清理自动恢复标志');
+      return;
+    }
+  }
+  throw new Error('跨课程导航超时：' + frame.contentDocument?.querySelector('[data-status]')?.textContent);
+}
+
+document.querySelector('#run').onclick = async () => {
+  document.querySelector('#run').disabled = true;
+  document.querySelector('#results').replaceChildren(); let passed = 0;
+  for (const [name, test] of cases) {
+    const row = document.createElement('li');
+    try { await test(await setup()); passed++; row.className = 'ok'; row.textContent = '通过：' + name; }
+    catch (error) { row.className = 'fail'; row.textContent = '失败：' + name + ' — ' + error.message; }
+    document.querySelector('#results').appendChild(row);
+  }
+  for (const [name, test, restored] of quickCases) {
+    const row = document.createElement('li');
+    try { await test(await setup(true, restored)); passed++; row.className = 'ok'; row.textContent = '通过：' + name; }
+    catch (error) { row.className = 'fail'; row.textContent = '失败：' + name + ' — ' + error.message; }
+    document.querySelector('#results').appendChild(row);
+  }
+  const navigationCases = [
+    ['跨两个课程导航、自动续播并核对完成', false, false],
+    ['服务器未确认课程完成时停止跨课程', true, false],
+    ['快速模式跨两门课并逐门确认完成', false, true],
+    ['快速模式服务器未确认完成时停止', true, true],
+    ['请求错误后恢复全部课程正常续播', false, false, true],
+    ['请求错误后恢复全部课程快速模式', false, true, true],
+    ['请求错误后只恢复本门课并保持正常倍速', false, false, true, true],
+  ];
+  for (const [name, refuse, quick, errorOnce, current] of navigationCases) {
+    const row = document.createElement('li');
+    try { await crossCourseTest(refuse, quick, errorOnce, current); passed++; row.className = 'ok'; row.textContent = '通过：' + name; }
+    catch (error) { row.className = 'fail'; row.textContent = '失败：' + name + ' — ' + error.message; }
+    document.querySelector('#results').appendChild(row);
+  }
+  document.querySelector('#summary').textContent = `${passed}/${cases.length + quickCases.length + navigationCases.length} 项通过`;
+  document.querySelector('#run').disabled = false;
+};
+</script>
+</html>

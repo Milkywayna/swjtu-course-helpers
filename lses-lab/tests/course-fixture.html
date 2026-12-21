@@ -1,0 +1,55 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>跨课程测试夹具</title><body>
+<script>
+const state = JSON.parse(sessionStorage.getItem('lses-test-state'));
+// 本地夹具压缩等待时间，生产脚本的重试/预热常量保持原值。
+const realNow = Date.now, realInterval = window.setInterval.bind(window);
+Date.now = () => realNow() * 20;
+window.setInterval = (callback, ms) => realInterval(callback, ms / 20);
+const path = location.pathname;
+const save = () => sessionStorage.setItem('lses-test-state', JSON.stringify(state));
+const restored = JSON.parse(sessionStorage.getItem('lses-autoplay-run-v1') || 'null');
+if (state.errorOnce && restored?.retryCount) { state.restoredMode = restored.mode; state.restoredStrategy = restored.strategy; save(); }
+if (path === '/lab-study-front/course') {
+  document.body.innerHTML = state.done.map((done, i) => `<div class="ivu-card-body"><p class="title_name">测试课程${i}</p><p class="courseProgress">${done ? 1 : 0}/1 课时</p><button>开始学习</button></div>`).join('');
+  document.querySelectorAll('button').forEach((button, i) => button.onclick = () => { state.clicks.push(i); save(); location.assign('/lab-study-front/course/list/' + i); });
+} else if (path.includes('/course/list/')) {
+  const i = Number(path.split('/').pop());
+  document.body.innerHTML = `<li class="classItem"><p class="chapteritem_title">课时${i}</p><span class="chapteritem_right">00:01</span><button class="studybtn">开始学习</button></li>`;
+  document.querySelector('button').onclick = () => location.assign('/lab-study-front/coursePlayer?periodId=' + i);
+} else {
+  const i = Number(new URLSearchParams(location.search).get('periodId'));
+  document.body.innerHTML = `<li class="classItem"><p class="chapteritem_title chapteractive">课时${i}</p><button class="studybtn">开始学习</button></li><div id="J_prismPlayer"><video></video></div>`;
+  const video = document.querySelector('video');
+  let paused = true, ended = false, sent = false, currentTime = 0;
+  Object.defineProperties(video, {
+    paused: {get: () => paused}, ended: {get: () => ended}, readyState: {get: () => 4},
+    duration: {get: () => 600},
+    seekable: {get: () => ({length: 1, start: () => 0, end: () => 600})},
+    currentTime: {get: () => currentTime, set: value => { currentTime = value; state.seekCount++; save(); if (value >= 598.5) finishSoon(); }},
+  });
+  video.pause = () => { paused = true; };
+  video.play = () => {
+    paused = false; currentTime += 1;
+    if (!state.quick) finishSoon();
+    return Promise.resolve();
+  };
+  function finishSoon() {
+    if (!sent) { sent = true; setTimeout(() => {
+      if (paused) return;
+      ended = true; paused = true;
+      if (state.errorOnce && !state.errors) {
+        state.errors = 1; save();
+        const error = document.createElement('div'); error.className = 'ivu-modal-content';
+        error.innerHTML = '<div class="ivu-modal-body">请求错误</div><button>确定</button>';
+        document.body.appendChild(error); video.dispatchEvent(new Event('ended')); return;
+      }
+      if (!state.refuseProgress) state.done[i] = true;
+      save();
+      const dialog = document.createElement('div'); dialog.className = 'ivu-modal-content'; dialog.innerHTML = '视频已经播放完毕，请选择其他视频!<button>确定</button>';
+      dialog.querySelector('button').onclick = () => dialog.remove(); document.body.appendChild(dialog);
+      video.dispatchEvent(new Event('ended'));
+    }, 200); }
+  }
+}
+const script = document.createElement('script'); script.src = '/lses-autoplay.user.js'; document.body.appendChild(script);
+</script></body></html>

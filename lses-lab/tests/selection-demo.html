@@ -1,0 +1,16 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>划词发送 · 本地演示</title>
+<style>body{font:22px/2 system-ui;max-width:1000px;margin:60px auto}#sample{padding:30px;border:1px solid #ddd}pre{font-size:15px;white-space:pre-wrap}</style>
+<h1>划词发送 · 本地演示</h1><p>拖选下面文字。仅记录模拟打开的任务，不连接 DeepSeek。</p>
+<p id="sample">实验室通风</p><pre id="result">尚未划词</pre>
+<script>
+const store = new Map(); window.demoQueries = [];
+window.GM_getValue = (key, fallback) => store.has(key) ? store.get(key) : fallback;
+window.GM_setValue = (key, value) => store.set(key, value);
+window.GM_deleteValue = key => store.delete(key);
+window.GM_listValues = () => [...store.keys()];
+window.GM_openInTab = url => {
+  const id = new URL(url).hash.split('=')[1]; const request = store.get('lses-deepseek-query-' + id);
+  const entry = {url, text:request.text}; window.demoQueries.push(entry);
+  document.querySelector('#result').textContent = JSON.stringify(window.demoQueries, null, 2); return {};
+};
+</script><script src="/lses-deepseek-selection.user.js"></script></html>

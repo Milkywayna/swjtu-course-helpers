@@ -1,0 +1,153 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>必学补时长 · 本地验证</title>
+<style>body{font:16px/1.7 system-ui;max-width:960px;margin:30px auto}iframe{width:940px;height:320px;border:1px solid #ccd}.ok{color:green}.fail{color:crimson}</style>
+<h1>必学补时长 · 本地验证</h1><p>仅用本地课时及平台记录替身，时间按 20 倍压缩，不访问真实学校接口。</p><button id="run">运行验证</button><p id="summary">等待运行</p><ol id="results"></ol><div id="fixture"></div>
+<script>
+const assert=(v,m)=>{if(!v)throw Error(m);};
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const read=()=>JSON.parse(sessionStorage.getItem('lses-time-test-state'));
+async function setup(options={}) {
+  sessionStorage.removeItem('lses-autoplay-run-v1');
+  sessionStorage.setItem('lses-time-test-state',JSON.stringify({rows:options.rows||[
+    {title:'已达标课时',must:true,required:2,learned:2},
+    {title:'必学甲',must:true,required:2,learned:0},
+    {title:'选学课时',must:false,required:10,learned:0},
+    {title:'必学乙',must:true,required:3,learned:0},
+  ],entries:[],rates:[],seeks:[],actualPlayed:[],examClicks:0,pageClicks:0,backClicks:0,replays:0,...options}));
+  const frame=document.createElement('iframe');frame.src='/lab-study-front/examTask/999001';
+  await new Promise(resolve=>{frame.onload=resolve;document.querySelector('#fixture').replaceChildren(frame);});
+  const end=Date.now()+3000;
+  while(!frame.contentDocument?.querySelector('[data-time]')&&Date.now()<end)await sleep(25);
+  frame.contentDocument.querySelector('[data-time]').click();
+  return frame;
+}
+async function waitFor(frame, predicate, timeout=45000) {
+  const end=Date.now()+timeout;
+  while(Date.now()<end){
+    const text=frame.contentDocument?.querySelector('[data-status]')?.textContent||'';
+    if(predicate(text,frame.contentDocument))return text;
+    await sleep(50);
+  }
+  throw Error('等待超时：'+frame.contentDocument?.querySelector('[data-status]')?.textContent);
+}
+const cases=[
+  ['跨页跳过已达标/选学项，重播已完成视频且不进入考试',async()=>{
+    const f=await setup();await waitFor(f,text=>text.includes('补学结束'));
+    const s=read();assert(s.entries.join()==='1,3','只应进入两个未达标必学项');
+    assert(s.pageClicks>0&&s.backClicks===2,'应实际翻页并用播放器返回按钮');
+    assert(s.rates.every(rate=>rate===1)&&s.seeks.every(value=>value===0),'只用1倍速和从头重播');
+    assert(s.replays>0&&s.actualPlayed.every(value=>value>=22),'短视频应正常重复播放足够的实际时间');
+    assert(s.examClicks===0&&!sessionStorage.getItem('lses-autoplay-run-v1'),'达标即清理任务，不点击考试');
+  }],
+  ['平台延迟5分钟更新时先补其他项目，最后重新核对',async()=>{
+    const f=await setup({delayCredit:true});await waitFor(f,text=>text.includes('补学结束'));
+    const s=read();assert(s.entries.join()==='1,3','更新等待期间不得反复播放同一项');
+    assert(s.pending.length===0&&s.examClicks===0,'必须等到平台记录真正更新');
+  }],
+  ['播放后没有新增平台时长时停止，不虚报达标',async()=>{
+    const f=await setup({refuseCredit:true,rows:[{title:'拒绝计时课时',must:true,required:2,learned:0}]});
+    await waitFor(f,text=>text.includes('未记录新增时长'));
+    assert(read().entries.length===1&&read().examClicks===0,'不无限重播或进入考试');
+  }],
+  ['请求错误后保持补时长模式，等待更新后重新读取清单',async()=>{
+    const f=await setup({errorOnce:true,rows:[{title:'报错课时',must:true,required:2,learned:0}]});
+    await waitFor(f,text=>text.includes('补学结束'));
+    const s=read();assert(s.errorFired&&s.entries.length===2,'应真正报错后重新进入该项');
+    assert(s.restored?.mode==='time'&&s.restored?.strategy==='play'&&s.rates.every(rate=>rate===1),'必须保留补时长和1倍速');
+  }],
+  ['手动暂停和缓冲期间不增加估算时长，停止后不续播',async()=>{
+    const f=await setup({rows:[{title:'暂停测试课时',must:true,required:120,learned:0}]});
+    await waitFor(f,(text,doc)=>Boolean(doc?.querySelector('#pause-test'))&&text.includes('1 倍速'));
+    await sleep(300);f.contentDocument.querySelector('#pause-test').click();await sleep(100);
+    const before=f.contentDocument.querySelector('[data-progress]').textContent;await sleep(400);
+    assert(f.contentDocument.querySelector('[data-progress]').textContent===before,'暂停时不应增加估算');
+    f.contentDocument.querySelector('#resume-test').click();f.contentDocument.querySelector('#buffer-test').click();await sleep(100);
+    const buffered=f.contentDocument.querySelector('[data-progress]').textContent;await sleep(400);
+    assert(f.contentDocument.querySelector('[data-progress]').textContent===buffered,'缓冲时不应增加估算');
+    f.contentDocument.querySelector('[data-stop]').click();await sleep(400);
+    assert(!sessionStorage.getItem('lses-autoplay-run-v1')&&read().backClicks===0,'停止后不继续补学或返回');
+  }],
+  ['等待平台更新时停止会取消后续刷新',async()=>{
+    const f=await setup({delayCredit:true,rows:[{title:'等待测试课时',must:true,required:1,learned:0}]});
+    await waitFor(f,text=>text.includes('等待平台更新'));
+    f.contentDocument.querySelector('[data-stop]').click();await sleep(500);
+    assert(!sessionStorage.getItem('lses-autoplay-run-v1')&&read().entries.length===1,'取消后不恢复任务');
+  }],
+  ['非音视频必学项保留给用户处理',async()=>{
+    const f=await setup({rows:[{title:'必学文章',module:'安全知识库',must:true,required:2,learned:0}]});
+    await waitFor(f,text=>text.includes('不是音视频课时'));assert(!read().entries.length&&read().examClicks===0,'不擅自操作其他模块');
+  }],
+  ['同一考核内手动换课，即使同时报错也取消恢复',async()=>{
+    const f=await setup({rows:[{title:'路由测试课时',must:true,required:120,learned:0}]});
+    await waitFor(f,text=>text.includes('1 倍速'));
+    const win=f.contentWindow,doc=f.contentDocument;
+    win.history.replaceState(null,'','/lab-study-front/coursePlayer?fixture=time&periodId=999&examId=999001&requireStudyLength=120');
+    const error=doc.createElement('div');error.className='ivu-modal-content';error.innerHTML='<div class="ivu-modal-body">请求错误</div>';doc.body.appendChild(error);
+    await waitFor(f,text=>text.includes('已离开本次必学清单'));
+    assert(!sessionStorage.getItem('lses-autoplay-run-v1')&&read().entries.length===1,'手动换课后不得自动拉回原任务');
+  }],
+  ['手动向前跳转不把跳过的进度计为学习时长',async()=>{
+    const f=await setup({mediaDuration:600,rows:[{title:'进度测试课时',must:true,required:120,learned:0}]});
+    await waitFor(f,text=>text.includes('1 倍速'));await sleep(200);
+    f.contentDocument.querySelector('#seek-test').click();await sleep(250);
+    const text=f.contentDocument.querySelector('[data-progress]').textContent;
+    assert(text.includes('约 0分')&&read().backClicks===0,'跳过近600秒不能满足120秒的实际时长');
+    f.contentDocument.querySelector('[data-stop]').click();
+  }],
+  ['侧栏切课保持URL不变并同时报错时，仍停止原任务',async()=>{
+    const f=await setup({rows:[{title:'播放器身份测试',must:true,required:120,learned:0}]});
+    await waitFor(f,text=>text.includes('1 倍速'));
+    const doc=f.contentDocument;
+    doc.querySelector('#J_prismPlayer').replaceChildren(doc.createElement('video'));
+    const error=doc.createElement('div');error.className='ivu-modal-content';error.innerHTML='<div class="ivu-modal-body">请求错误</div>';doc.body.appendChild(error);
+    await waitFor(f,text=>text.includes('已被切换'));
+    assert(!sessionStorage.getItem('lses-autoplay-run-v1')&&read().entries.length===1,'不得在丢失播放器身份后恢复旧任务');
+  }],
+  ['总时长/列表/加载提示/标签超时自动退避重试，恢复后继续补学',async()=>{
+    const f=await setup({listFailures:['totals','rows','spinner','tab','rows'],rows:[{title:'清单重试课时',must:true,required:2,learned:0}]});
+    for (const [index,delay] of [5,15,30,60,60].entries()) {
+      await waitFor(f,text=>text.includes(`第 ${index+1} 次`),6000);
+      const run=JSON.parse(sessionStorage.getItem('lses-autoplay-run-v1'));
+      const remaining=(run.recoverAt-f.contentWindow.Date.now())/1000;
+      assert(run.mode==='time'&&run.strategy==='play'&&run.taskPath.endsWith('/999001'),'重试不丢失模式与清单');
+      assert(remaining>delay-3&&remaining<=delay,'按5/15/30/60/60秒退避，不频繁刷新');
+    }
+    await waitFor(f,text=>text.includes('补学结束'),10000);
+    assert(read().entries.length===1&&read().examClicks===0,'清单恢复后仅补学一次，不进入考试');
+  }],
+  ['翻页卡住时重新读取清单，成功后继续处理下一页',async()=>{
+    const f=await setup({failPageOnce:true,rows:[{title:'选学项',must:false,required:1,learned:0},{title:'下一页必学',must:true,required:2,learned:0}]});
+    await waitFor(f,text=>text.includes('翻页超时')&&text.includes('第 1 次'),6000);
+    await waitFor(f,text=>text.includes('补学结束'),10000);
+    assert(read().pageFailureFired&&read().entries.join()==='1'&&read().examClicks===0,'翻页恢复应重新核对并只进入必学项');
+  }],
+  ['清单超时重试保留已播放项目的待核对记录',async()=>{
+    const f=await setup({delayCredit:true,listFailures:[null,null,'spinner'],rows:[{title:'待核对课时',must:true,required:2,learned:0}]});
+    await waitFor(f,text=>text.includes('清单加载超时')&&text.includes('第 1 次'),10000);
+    const run=JSON.parse(sessionStorage.getItem('lses-autoplay-run-v1'));
+    assert(run.awaiting.length===1&&run.awaiting[0].title==='待核对课时','超时不得丢失待核对项');
+    await waitFor(f,text=>text.includes('补学结束'));
+    assert(read().entries.length===1,'刷新后仍等待平台更新，不重复播放待核对项');
+  }],
+  ['清单超时倒计时中停止会取消刷新与续播',async()=>{
+    const f=await setup({listFailures:['rows']});
+    await waitFor(f,text=>text.includes('第 1 次'),6000);
+    const visits=read().listVisits;
+    f.contentDocument.querySelector('[data-stop]').click();await sleep(700);
+    assert(!sessionStorage.getItem('lses-autoplay-run-v1')&&read().listVisits===visits&&!read().entries.length,'停止后不刷新、不播放');
+  }],
+  ['清单超时倒计时中手动切换已学标签会取消恢复',async()=>{
+    const f=await setup({listFailures:['rows']});
+    await waitFor(f,text=>text.includes('第 1 次'),6000);
+    const visits=read().listVisits;
+    f.contentDocument.querySelector('.ivu-tabs-tab-active').textContent='已学';
+    await sleep(700);
+    assert(!sessionStorage.getItem('lses-autoplay-run-v1')&&read().listVisits===visits&&!read().entries.length,'手动切换清单后不得被自动拉回');
+  }],
+];
+document.querySelector('#run').onclick=async()=>{
+  document.querySelector('#run').disabled=true;document.querySelector('#results').replaceChildren();let passed=0;
+  for(const [name,test]of cases){const li=document.createElement('li');li.textContent='进行中：'+name;document.querySelector('#results').appendChild(li);
+    try{await test();passed++;li.className='ok';li.textContent='通过：'+name;}catch(e){li.className='fail';li.textContent='失败：'+name+' — '+e.message;}}
+  document.querySelector('#summary').textContent=`${passed}/${cases.length} 项通过`;document.querySelector('#run').disabled=false;
+};
+</script></html>

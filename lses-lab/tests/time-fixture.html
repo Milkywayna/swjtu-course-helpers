@@ -1,0 +1,89 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>必学时长测试夹具</title><body>
+<script>
+const KEY = 'lses-time-test-state';
+const state = JSON.parse(sessionStorage.getItem(KEY));
+const realNow = Date.now, realInterval = window.setInterval.bind(window), SPEED = 20;
+Date.now = () => realNow() * SPEED;
+window.setInterval = (fn, ms) => realInterval(fn, ms / SPEED);
+const save = () => sessionStorage.setItem(KEY, JSON.stringify(state));
+const clock = value => `00:${String(Math.floor(value / 60)).padStart(2,'0')}:${String(Math.floor(value % 60)).padStart(2,'0')}`;
+const path = location.pathname;
+state.pending ||= [];
+for (const item of state.pending.filter(item => item.at <= Date.now())) state.rows[item.index].learned += item.seconds;
+state.pending = state.pending.filter(item => item.at > Date.now());
+const savedRun = JSON.parse(sessionStorage.getItem('lses-autoplay-run-v1') || 'null');
+if (savedRun?.retryCount) state.restored = {mode:savedRun.mode, strategy:savedRun.strategy, taskPath:savedRun.taskPath};
+save();
+if (path.includes('/examTask/')) {
+  const activeVisit = savedRun ? (state.listVisits = (state.listVisits || 0) + 1) : 0;
+  save();
+  let page = 0;
+  function render() {
+    const missing = state.rows.map((row,index) => ({...row,index})).filter(row => row.learned < row.required);
+    const rows = missing.slice(page, page + 1);
+    const required = state.rows.filter(row => row.must).reduce((n,row)=>n+row.required,0);
+    const learned = state.rows.filter(row => row.must).reduce((n,row)=>n+Math.min(row.required,row.learned),0);
+    let area = document.querySelector('#table');
+    if (!area) {
+      document.body.innerHTML = '<div class="m-center"><div class="time"></div><div class="risk-name">必学时长</div></div><button id="exam">开始考试</button><div class="ivu-tabs-tab ivu-tabs-tab-active">未学</div><div class="search-box"></div><div id="table"></div>';
+      document.querySelector('#exam').onclick = () => { state.examClicks++; save(); };
+      area = document.querySelector('#table');
+    }
+    document.querySelector('.time').textContent = clock(learned)+' / '+clock(required);
+    area.innerHTML = '<div class="ivu-table-body"><table><tbody>'+rows.map(row=>`<tr><td><p class="ppp">${row.title}</p>${row.must?'<span class="must">必学</span>':''}</td><td>${row.module||'微课堂'}</td><td>已学习：${clock(row.learned)} / ${clock(row.required)}</td><td><button data-index="${row.index}">去学习</button></td></tr>`).join('')+'</tbody></table></div>' +
+      (rows.length?'':'<div class="ivu-table-tip">暂无数据</div>')+
+      `<ul class="ivu-page"><li class="ivu-page-item-active">${page+1}</li><li class="ivu-page-next ${page+1>=missing.length?'ivu-page-disabled':''}">下一页</li></ul>`;
+    area.querySelectorAll('button').forEach(button=>button.onclick=()=>{
+      const index=Number(button.dataset.index),row=state.rows[index]; state.entries.push(index); save();
+      location.assign(`/lab-study-front/coursePlayer?fixture=time&periodId=${index}&examId=999001&requireStudyLength=${row.required}&studyLength=${row.learned}`);
+    });
+    area.querySelector('.ivu-page-next').onclick=()=>{
+      if(page+1>=missing.length)return;
+      state.pageClicks++; save(); page++;
+      // 分页标记先改变、数据延后返回，验证不会误用上一页的行。
+      area.querySelector('.ivu-page-item-active').textContent=String(page+1);
+      if (state.failPageOnce && !state.pageFailureFired) { state.pageFailureFired=true; save(); return; }
+      setTimeout(render,60);
+    };
+  }
+  render();
+  const failure = activeVisit ? state.listFailures?.[activeVisit - 1] : null;
+  if (failure === 'totals') document.querySelector('.time').textContent='加载中';
+  if (failure === 'rows') document.querySelector('.ivu-table-body').replaceChildren();
+  if (failure === 'tab') document.querySelector('.ivu-tabs-tab-active').classList.remove('ivu-tabs-tab-active');
+  if (failure === 'spinner') {
+    const spin=document.createElement('div');spin.className='ivu-spin-fix';spin.textContent='加载中';document.querySelector('#table').appendChild(spin);
+  }
+} else {
+  const index=Number(new URLSearchParams(location.search).get('periodId'));
+  const row=state.rows[index];
+  document.body.innerHTML='<div class="player_bg"><div class="back">返回课程主页</div><li class="classItem"><p class="chapteritem_title chapteractive chapterfinshed">'+row.title+'</p><button class="studybtn">再次学习</button></li><div id="J_prismPlayer"><video></video></div></div><button id="pause-test">暂停测试</button><button id="resume-test">继续测试</button><button id="buffer-test">缓冲测试</button><button id="seek-test">向前跳转测试</button>';
+  const video=document.querySelector('video');
+  let paused=true,ended=false,time=8,ready=4,elapsed=0,last=Date.now(),errorSent=false;
+  Object.defineProperties(video,{paused:{get:()=>paused},ended:{get:()=>ended},readyState:{get:()=>ready},duration:{get:()=>state.mediaDuration||8},seeking:{get:()=>false},currentTime:{get:()=>time,set:v=>{state.seeks.push(v);time=v;ended=false;save();}}});
+  video.pause=()=>{paused=true;};
+  video.play=()=>{state.rates.push(video.playbackRate);paused=false;ended=false;save();return Promise.resolve();};
+  function modal(text) {const m=document.createElement('div');m.className='ivu-modal-content';m.innerHTML='<div class="ivu-modal-body">'+text+'</div><button>确定</button>';m.querySelector('button').onclick=()=>m.remove();document.body.appendChild(m);}
+  modal('视频已经学习完，是否重新学习!');
+  realInterval(()=>{
+    const now=Date.now(),delta=(now-last)/1000;last=now;
+    if(paused||ended||ready<3)return;
+    elapsed+=delta;time+=delta*video.playbackRate;
+    if(state.errorOnce&&!state.errorFired&&elapsed>1&&!errorSent){errorSent=true;state.errorFired=true;save();modal('请求错误');}
+    if(time>=video.duration){time=video.duration;ended=true;paused=true;state.replays++;save();modal('视频已经播放完毕，请选择其他视频!');video.dispatchEvent(new Event('ended'));}
+  },20);
+  document.querySelector('.back').onclick=()=>{
+    paused=true;state.backClicks++;state.actualPlayed.push(elapsed);
+    if(!state.refuseCredit) {
+      if(state.delayCredit)state.pending.push({index,seconds:Math.floor(elapsed),at:Date.now()+300000});
+      else row.learned+=Math.floor(elapsed);
+    }
+    save();location.assign('/lab-study-front/examTask/999001');
+  };
+  document.querySelector('#pause-test').onclick=()=>video.pause();
+  document.querySelector('#resume-test').onclick=()=>{ready=4;video.play();};
+  document.querySelector('#buffer-test').onclick=()=>{ready=2;};
+  document.querySelector('#seek-test').onclick=()=>{video.currentTime=video.duration-1;};
+}
+const script=document.createElement('script');script.src='/lses-autoplay.user.js';document.body.appendChild(script);
+</script></body></html>
