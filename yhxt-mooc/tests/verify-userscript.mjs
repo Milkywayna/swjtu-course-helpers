@@ -134,6 +134,7 @@ function setupViewResourceShell(env, {
   initialTitle = '第1节 视频',
   videoSrc = 'https://yhxt.swjtu.edu.cn/mock/v1.mp4',
   effectivePercent = null,
+  recordPoint = '01:00',
 } = {}) {
   const doc = env.document;
   const clicks = [];
@@ -289,7 +290,7 @@ function setupViewResourceShell(env, {
         rec.className = 'video-learning-record';
         const sum = doc.createElement('div');
         sum.className = 'video-learning-record__summary';
-        sum.textContent = `有效记录点 01:00 / 有效进度 ${effPct}%`;
+        sum.textContent = `有效记录点 ${recordPoint} / 有效进度 ${effPct}%`;
         rec.appendChild(sum);
         shell.appendChild(rec);
       }
@@ -421,7 +422,10 @@ await test('Static: zero native dialogs, zero spoofing/API interception/seeking/
   assert.ok(!/defineProperty\s*\(\s*document/.test(codeOnly), 'Found forbidden Object.defineProperty(document, ...)');
   assert.ok(!/document\.(?:hidden|visibilityState|hasFocus)\s*=(?!=)/.test(codeOnly), 'Found forbidden visibility/focus spoofing');
   assert.ok(!/\bfetch\s*\(|XMLHttpRequest|sendBeacon/.test(codeOnly), 'Found forbidden network interception/API call');
-  assert.ok(!/\.currentTime\s*=(?!=)/.test(codeOnly), 'Found forbidden programmatic video.currentTime assignment');
+  // 仅允许把播放位置移回「有效记录未覆盖区间开头」：开播定位 + 播完补播，共 2 处赋值
+  const seekAssignments = codeOnly.match(/\.currentTime\s*=(?!=)/g) || [];
+  assert.ok(seekAssignments.length <= 2, `Unexpected extra video.currentTime assignments: ${seekAssignments.length}`);
+  assert.ok(/function seekToUncoveredStart/.test(codeOnly), 'currentTime writes must live in the uncovered-interval helper');
   assert.ok(!/\binnerHTML\s*=/.test(codeOnly), 'Expected zero innerHTML assignments');
   assert.ok(!/\bunsafeWindow\b/.test(codeOnly), 'Found forbidden unsafeWindow usage');
   assert.ok(!/\beval\s*\(|new\s+Function\b/.test(codeOnly), 'Found forbidden eval/new Function');
@@ -1093,6 +1097,7 @@ await test('Race: rapid ended + watchdog ticks only switch once', async () => {
 await test('Video: effective progress <100% logs warning and advances by default', async () => {
   const env = createBrowserEnv({
     url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=90',
+    initialGMStore: { settings_v1: { seekToUncovered: false } },
   });
   const scene = setupViewResourceShell(env, {
     initialMode: 'video',
@@ -1116,6 +1121,140 @@ await test('Video: effective progress <100% logs warning and advances by default
   assert.equal(scene.clicks.length, 1);
   assert.equal(scene.clicks[0].title, '下一节');
   hook.destroy();
+});
+
+await test('Video: starts from first uncovered position (有效记录点) instead of 0', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=91',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: '有无效区间的视频',
+    effectivePercent: 50,
+    recordPoint: '01:00',
+    treeSpec: [{ kind: 'video', title: '有无效区间的视频', status: 'progress', progressPct: 50 }],
+  });
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(300);
+  const v = scene.initialEl;
+  assert.equal(v.seekWrites.length, 1, 'Should seek exactly once');
+  assert.ok(Math.abs(v.currentTime - 60) < 1, `Expected ~60s, got ${v.currentTime}`);
+  await env.clock.advanceBy(3000);
+  assert.equal(v.seekWrites.length, 1, 'Must not re-seek');
+  hook.destroy();
+});
+
+await test('Video: record point at 00:00 or disabled setting -> no seek', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=92',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: 'V',
+    effectivePercent: 0,
+    recordPoint: '00:00',
+    treeSpec: [{ kind: 'video', title: 'V', status: 'unstarted' }],
+  });
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(1500);
+  assert.equal(scene.initialEl.seekWrites.length, 0);
+  hook.destroy();
+
+  const env2 = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=93',
+    initialGMStore: { settings_v1: { seekToUncovered: false } },
+  });
+  const scene2 = setupViewResourceShell(env2, {
+    initialMode: 'video',
+    initialTitle: 'V',
+    effectivePercent: 50,
+    recordPoint: '01:00',
+    treeSpec: [{ kind: 'video', title: 'V', status: 'progress', progressPct: 50 }],
+  });
+  const hook2 = loadUserscript(env2);
+  await env2.clock.advanceBy(1500);
+  assert.equal(scene2.initialEl.seekWrites.length, 0);
+  hook2.destroy();
+});
+
+await test('Video: ended with <100% and uncovered interval seeks back to its start instead of advancing', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=94',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: 'V',
+    effectivePercent: 70,
+    recordPoint: '00:30',
+    treeSpec: [
+      { kind: 'video', title: 'V', status: 'progress', progressPct: 70 },
+      { kind: 'video', title: 'Next', status: 'unstarted' },
+    ],
+  });
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(300);
+  const v = scene.initialEl;
+  v.simulateEnded();
+  await env.clock.advanceBy(16000);
+  assert.ok(v.seekWrites.length >= 2, 'Expected a seek back after ended');
+  assert.ok(Math.abs(v.seekWrites[v.seekWrites.length - 1].to - 30) < 1);
+  assert.equal(scene.clicks.length, 0, 'Must not advance while replaying the uncovered interval');
+  hook.destroy();
+});
+
+await test('Video: already-completed video jumps to next unfinished resource', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=97',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: '已看完',
+    effectivePercent: 100,
+    recordPoint: '02:00',
+    initialSelectedIndex: 0,
+    treeSpec: [
+      { kind: 'video', title: '已看完', status: 'completed' },
+      { kind: 'video', title: '未看视频', status: 'unstarted' },
+    ],
+    onSelectNode(rec, { renderMiddle }) {
+      renderMiddle({ mode: 'video', title: rec.spec.title });
+    },
+  });
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(3000);
+  assert.equal(scene.clicks.length, 1);
+  assert.equal(scene.clicks[0].title, '未看视频');
+  assert.equal(scene.initialEl.seekWrites.length, 0);
+  hook.destroy();
+});
+
+await test('Route: course-chapter auto-opens first unfinished resource (can be disabled)', async () => {
+  const html = `
+    <div class="chapter-list">
+      <div class="resource-item" id="r1">
+        <span class="resource-label"><div class="resource-icon video-icon"></div><div class="line-clamp-1 fs14">已完成</div></span>
+        <span class="learning-status is-completed">已完成</span>
+      </div>
+      <div class="resource-item" id="r2">
+        <span class="resource-label"><div class="resource-icon video-icon"></div><div class="line-clamp-1 fs14">待学</div></span>
+        <span class="learning-status is-progress">进度 35%</span>
+      </div>
+    </div>`;
+  for (const [enabled, expected] of [[true, ['r2']], [false, []]]) {
+    const env = createBrowserEnv({
+      url: 'https://yhxt.swjtu.edu.cn/study/webcourse/course-chapter?lessonId=43',
+      initialGMStore: { settings_v1: { autoJumpUnfinished: enabled } },
+    });
+    const clicked = [];
+    env.document.body.innerHTML = html;
+    for (const id of ['r1', 'r2']) {
+      env.document.getElementById(id).addEventListener('click', () => clicked.push(id));
+    }
+    const hook = loadUserscript(env);
+    await env.clock.advanceBy(4000);
+    assert.deepEqual(clicked, expected);
+    hook.destroy();
+  }
 });
 
 await test('Edge: SPA viewResource -> viewResource URL change resets endedHandled & doc state', async () => {

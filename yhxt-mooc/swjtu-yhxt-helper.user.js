@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         西南交通大学扬华学堂自动连播助手
 // @namespace    https://yhxt.swjtu.edu.cn/
-// @version      1.0.0
+// @version      1.1.0
 // @description  用于 OCS Desktop / ScriptCat / Tampermonkey 的扬华学堂课程视频与课件自动连播辅助脚本（不篡改进度、不自动答题、遇测验或异常自动暂停）
 // @author       Milkywayna
 // @license      LicenseRef-MITNC-1.0
@@ -37,7 +37,7 @@
 
   // ---- 常量与默认配置 ----
   const SCRIPT_NAME = '扬华学堂自动连播助手';
-  const SCRIPT_VERSION = '1.0.0';
+  const SCRIPT_VERSION = '1.1.0';
   const HOST_ID = 'swjtu-yhxt-helper-root';
   const STORAGE_PREFIX = 'swjtu_yhxt_helper:';
   const SETTINGS_KEY = 'settings_v1';
@@ -54,6 +54,8 @@
     endedDelaySec: 3.5,
     autoCloseDrawer: true,
     replayIfIncomplete: false,
+    seekToUncovered: true,
+    autoJumpUnfinished: true,
     docMinWaitSec: 12,
     docMaxWaitSec: 25,
     titlePrefix: true,
@@ -160,6 +162,8 @@
     merged.autoStudyDocs = Boolean(merged.autoStudyDocs);
     merged.autoCloseDrawer = Boolean(merged.autoCloseDrawer);
     merged.replayIfIncomplete = Boolean(merged.replayIfIncomplete);
+    merged.seekToUncovered = Boolean(merged.seekToUncovered);
+    merged.autoJumpUnfinished = Boolean(merged.autoJumpUnfinished);
     merged.titlePrefix = Boolean(merged.titlePrefix);
 
     const rateNum = Number(merged.playbackRate);
@@ -218,6 +222,7 @@
     statusText: '初始化中',
     notice: null, // { level: 'info'|'warn'|'error'|'success', text: string, key?: string }
     chapterStats: null,
+    chapterAutoStartDone: false,
     noticeHasChapterBtn: false,
     lastNotifyKey: '',
     lastTitlePrefix: '',
@@ -250,6 +255,9 @@
     videoSrc: '',
     reloadAttempted: false,
     replayAttempts: 0,
+    gapSeekDone: false,
+    gapReplays: 0,
+    completedJumpChecked: false,
     lastPlayAttemptAt: 0,
     lastPausedRetryAt: 0,
     autoplayBlocked: false,
@@ -518,6 +526,9 @@
     currentLesson.videoSrc = '';
     currentLesson.reloadAttempted = false;
     currentLesson.replayAttempts = 0;
+    currentLesson.gapSeekDone = false;
+    currentLesson.gapReplays = 0;
+    currentLesson.completedJumpChecked = false;
     currentLesson.lastPlayAttemptAt = 0;
     currentLesson.lastPausedRetryAt = 0;
     currentLesson.autoplayBlocked = false;
@@ -823,6 +834,19 @@
     return true;
   }
 
+  // 进入课程章节页后（目录加载完成时）自动点击首个未完成资源，每次进入页面只触发一次
+  function maybeAutoStartFromChapter() {
+    if (runtime.chapterAutoStartDone) return;
+    if (!settings.autoJumpUnfinished || !settings.enabled || runtime.userPaused) return;
+    if (runtime.safetyPaused || runtime.courseCompleted) return;
+    const stats = runtime.chapterStats;
+    if (!stats || stats.total === 0) return;
+    runtime.chapterAutoStartDone = true;
+    if (!stats.firstUnfinishedEl) return;
+    addLog('已启用「自动跳转未完成视频」，正在自动进入首个未完成资源。', 'info');
+    startFromFirstUnfinishedChapter();
+  }
+
   // ---- 课程空间（course-notice）辅助 ----
   function findCourseChapterMenuTarget() {
     const candidates = queryAll(
@@ -917,6 +941,110 @@
     const txt = textOf(el);
     const m = txt.match(/有效进度\s*(\d+(?:\.\d+)?)\s*%/);
     return m ? Number(m[1]) : null;
+  }
+
+  // ---- 有效播放区间（学习记录条）解析与「从未覆盖区间开头播放」 ----
+  function parseClockTimes(text) {
+    const out = [];
+    const re = /(\d{1,3}):(\d{2})(?::(\d{2}))?/g;
+    let m;
+    while ((m = re.exec(String(text || ''))) !== null) {
+      const sec =
+        m[3] !== undefined
+          ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])
+          : Number(m[1]) * 60 + Number(m[2]);
+      if (Number.isFinite(sec)) out.push(sec);
+    }
+    return out;
+  }
+
+  function parseStylePercent(styleText, prop) {
+    const m = String(styleText || '').match(new RegExp(`(?:^|[;\\s])${prop}\\s*:\\s*(-?\\d+(?:\\.\\d+)?)%`, 'i'));
+    return m ? Number(m[1]) : null;
+  }
+
+  // 返回 { recordPoint, covered: [[s,e]], gaps: [[s,e]] }（单位秒；缺失为 null/空数组）
+  function parseVideoRecord(duration) {
+    const info = { recordPoint: null, covered: [], gaps: [] };
+    const summary = document.querySelector('.video-learning-record__summary');
+    if (summary) {
+      const m = textOf(summary).match(/有效记录点\s*(\d{1,3}:\d{2}(?::\d{2})?)/);
+      if (m) {
+        const t = parseClockTimes(m[1]);
+        if (t.length) info.recordPoint = t[0];
+      }
+    }
+
+    if (Number.isFinite(duration) && duration > 0) {
+      const segs = queryAll(document, '.video-learning-record__effective-segment');
+      for (const seg of segs) {
+        const style = getAttr(seg, 'style') || '';
+        const left = parseStylePercent(style, 'left');
+        const width = parseStylePercent(style, 'width');
+        if (left === null || width === null || width <= 0) continue;
+        const start = Math.max(0, (left / 100) * duration);
+        const end = Math.min(duration, ((left + width) / 100) * duration);
+        if (end > start) info.covered.push([start, end]);
+      }
+    }
+
+    // 区间标签：根据文案判断是「无效/未覆盖」还是「有效」区间，无法判断的忽略（仅进诊断）
+    const tags = queryAll(document, '.video-learning-record__interval-tag');
+    for (const tag of tags) {
+      const txt = textOf(tag);
+      const times = parseClockTimes(txt);
+      if (times.length < 2 || times[1] <= times[0]) continue;
+      if (/无效|未覆盖|未观看|未学|缺失|空缺/.test(txt)) {
+        info.gaps.push([times[0], times[1]]);
+      } else if (/有效|已观看|已学|已覆盖/.test(txt)) {
+        info.covered.push([times[0], times[1]]);
+      }
+    }
+    return info;
+  }
+
+  function getFirstUncoveredStart(video) {
+    if (!video) return null;
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const rec = parseVideoRecord(duration);
+    const candidates = [];
+    if (rec.recordPoint !== null) candidates.push(rec.recordPoint);
+    for (const g of rec.gaps) candidates.push(g[0]);
+    if (rec.covered.length && duration > 0) {
+      const segs = rec.covered.slice().sort((a, b) => a[0] - b[0]);
+      let cursor = 0;
+      for (const [s, e] of segs) {
+        if (s - cursor > 1.5) break;
+        cursor = Math.max(cursor, e);
+      }
+      candidates.push(cursor);
+    }
+    if (!candidates.length) return null;
+    return Math.min(...candidates);
+  }
+
+  // 仅把播放位置移到「第一个未被有效记录覆盖的位置」，绝不越过它、不伪造进度
+  function seekToUncoveredStart(video, reason) {
+    if (!video || video.isConnected === false) return false;
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    if (!duration || video.readyState < 1) return false;
+    const target = getFirstUncoveredStart(video);
+    if (target === null) return false;
+    // 已全部覆盖（记录点在片尾）或记录点在片头：无需跳转
+    if (target >= duration - 2) return false;
+    if (target < 1.5) {
+      currentLesson.gapSeekDone = true;
+      return false;
+    }
+    currentLesson.gapSeekDone = true;
+    if (Math.abs(video.currentTime - target) <= 2) return false;
+    try {
+      video.currentTime = Math.max(0, target - 0.2);
+    } catch (_err) {
+      return false;
+    }
+    addLog(`有效记录存在未覆盖区间，已从其开头 ${formatSeconds(target)} 开始播放（${reason}）。`, 'info');
+    return true;
   }
 
   function getSelectedDrawerNodeEl() {
@@ -1602,6 +1730,31 @@
       addLog(warnMsg, 'warn');
       setNotice('warn', warnMsg, 'video:incomplete');
 
+      const gapStart = settings.seekToUncovered && currentLesson.gapReplays < 3 ? getFirstUncoveredStart(video) : null;
+      const canGapReplay =
+        gapStart !== null && Number.isFinite(video.duration) && gapStart < video.duration - 2;
+      if (canGapReplay) {
+        currentLesson.gapReplays += 1;
+        currentLesson.endedHandled = false;
+        currentLesson.endedWaiting = false;
+        currentLesson.gapSeekDone = true;
+        if (openedForCheck && settings.autoCloseDrawer) {
+          closeDrawer(getDrawerPanel());
+        }
+        addLog(
+          `有效进度 ${effectivePct}% 未满，回到未覆盖区间开头 ${formatSeconds(gapStart)} 补播（第 ${currentLesson.gapReplays}/3 次）。`,
+          'warn'
+        );
+        try {
+          video.currentTime = Math.max(0, gapStart - 0.2);
+        } catch (_err) {
+          // 忽略
+        }
+        ensureVideoPlaying(video, 'user-resume');
+        renderStatus();
+        return;
+      }
+
       if (settings.replayIfIncomplete && currentLesson.replayAttempts < 1) {
         currentLesson.replayAttempts += 1;
         currentLesson.endedHandled = false;
@@ -1918,6 +2071,20 @@
     return false;
   }
 
+  // 打开的是已满 100% 有效进度的视频时，自动跳到下一个未完成的资源（每节只判断一次）
+  function maybeJumpFromCompletedVideo(video) {
+    if (!settings.autoJumpUnfinished || !settings.skipCompleted) return false;
+    if (currentLesson.completedJumpChecked || runtime.isSwitching) return false;
+    const pct = parseEffectiveProgressPercent();
+    if (pct === null) return false;
+    currentLesson.completedJumpChecked = true;
+    if (pct < 100 || video.ended || currentLesson.endedHandled) return false;
+    if (video.currentTime > 5) return false;
+    addLog(`当前视频有效进度已 ${pct}%，自动跳转到下一个未完成资源。`, 'info');
+    advanceToNextLesson('jump-unfinished');
+    return true;
+  }
+
   function scanViewResource() {
     if (runtime.routeType !== 'viewResource' || runtime.safetyPaused) return;
 
@@ -1937,6 +2104,17 @@
       if (nextTitle) currentLesson.title = nextTitle;
       currentLesson.effectivePercent = parseEffectiveProgressPercent();
       if (isAutomationActive() && !currentLesson.endedWaiting && !runtime.isSwitching) {
+        if (maybeJumpFromCompletedVideo(video)) {
+          renderStatus();
+          return;
+        }
+        if (settings.seekToUncovered && !currentLesson.gapSeekDone && !video.ended) {
+          if (video.currentTime > 20) {
+            currentLesson.gapSeekDone = true;
+          } else {
+            seekToUncoveredStart(video, '开播');
+          }
+        }
         if (video.ended && !currentLesson.endedHandled) {
           onVideoEnded(video);
         } else if (video.paused && !video.ended) {
@@ -2039,6 +2217,9 @@
 
     if (prevRouteType !== info.type || isInitial || (info.type === 'viewResource' && prevUrl !== runtime.url)) {
       resetCurrentLessonFlags(false);
+    }
+    if (info.type === 'course-chapter' && (prevRouteType !== info.type || isInitial)) {
+      runtime.chapterAutoStartDone = false;
     }
 
     if (evaluateSafety()) {
@@ -2146,6 +2327,7 @@
 
     if (runtime.routeType === 'course-chapter') {
       runtime.chapterStats = parseChapterPageResources();
+      maybeAutoStartFromChapter();
       renderStatus();
     } else if (runtime.routeType === 'course-notice') {
       const hasBtn = Boolean(findCourseChapterMenuTarget());
@@ -2197,6 +2379,18 @@
         : null,
       learningRecordSummary: textOf(summaryEl),
       effectivePercent: parseEffectiveProgressPercent(),
+      learningRecord: (() => {
+        const dur = video && Number.isFinite(video.duration) ? video.duration : 0;
+        const rec = parseVideoRecord(dur);
+        return {
+          recordPoint: rec.recordPoint,
+          firstUncoveredStart: video ? getFirstUncoveredStart(video) : null,
+          covered: rec.covered.map((x) => x.map((v) => Number(v.toFixed(1)))),
+          gaps: rec.gaps,
+          intervalTags: queryAll(document, '.video-learning-record__interval-tag').map((el) => textOf(el)),
+          segmentStyles: queryAll(document, '.video-learning-record__effective-segment').map((el) => getAttr(el, 'style')),
+        };
+      })(),
       flags: {
         invalidVideo: hasInvalidVideoError(),
         emptyChapter: hasEmptyChapterState(),
@@ -2766,6 +2960,8 @@
       }
     });
     makeCheckbox('自动收起由脚本打开的目录抽屉', 'autoCloseDrawer');
+    makeCheckbox('自动跳转到未完成的视频（章节页/已完成视频）', 'autoJumpUnfinished');
+    makeCheckbox('从有效记录未覆盖区间开头播放', 'seekToUncovered');
     makeCheckbox('播完有效进度 <100% 时重播一次', 'replayIfIncomplete');
     makeCheckbox('异常/完成时显示页面标题前缀', 'titlePrefix', () => {
       if (!settings.titlePrefix) {
