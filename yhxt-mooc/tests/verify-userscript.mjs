@@ -1126,6 +1126,7 @@ await test('Video: effective progress <100% logs warning and advances by default
 await test('Video: starts from first uncovered position (有效记录点) instead of 0', async () => {
   const env = createBrowserEnv({
     url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=91',
+    initialGMStore: { settings_v1: { seekToUncovered: true, settingsRev: 2 } },
   });
   const scene = setupViewResourceShell(env, {
     initialMode: 'video',
@@ -1180,6 +1181,7 @@ await test('Video: record point at 00:00 or disabled setting -> no seek', async 
 await test('Video: ended with <100% and uncovered interval seeks back to its start instead of advancing', async () => {
   const env = createBrowserEnv({
     url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=94',
+    initialGMStore: { settings_v1: { seekToUncovered: true, settingsRev: 2 } },
   });
   const scene = setupViewResourceShell(env, {
     initialMode: 'video',

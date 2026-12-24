@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         西南交通大学扬华学堂自动连播助手
 // @namespace    https://yhxt.swjtu.edu.cn/
-// @version      1.1.0
+// @version      1.1.1
 // @description  用于 OCS Desktop / ScriptCat / Tampermonkey 的扬华学堂课程视频与课件自动连播辅助脚本（不篡改进度、不自动答题、遇测验或异常自动暂停）
 // @author       Milkywayna
 // @license      LicenseRef-MITNC-1.0
@@ -37,10 +37,11 @@
 
   // ---- 常量与默认配置 ----
   const SCRIPT_NAME = '扬华学堂自动连播助手';
-  const SCRIPT_VERSION = '1.1.0';
+  const SCRIPT_VERSION = '1.1.1';
   const HOST_ID = 'swjtu-yhxt-helper-root';
   const STORAGE_PREFIX = 'swjtu_yhxt_helper:';
   const SETTINGS_KEY = 'settings_v1';
+  const SETTINGS_REV = 2;
   const UI_STATE_KEY = 'ui_state_v1';
   const MAX_LOGS = 40;
   const ALLOWED_RATES = [1, 1.25, 1.5, 2];
@@ -54,7 +55,8 @@
     endedDelaySec: 3.5,
     autoCloseDrawer: true,
     replayIfIncomplete: false,
-    seekToUncovered: true,
+    // 默认关闭：平台自己会在会话开始时按 resumePosition 续播；脚本再写 currentTime 会被记作拖拽（seeked），导致有效进度不计入。
+    seekToUncovered: false,
     autoJumpUnfinished: true,
     docMinWaitSec: 12,
     docMaxWaitSec: 25,
@@ -156,6 +158,11 @@
   // ---- 配置归一化 ----
   function sanitizeSettings(raw) {
     const merged = Object.assign({}, DEFAULT_SETTINGS, raw && typeof raw === 'object' ? raw : {});
+    // 设置迁移：旧版本曾默认开启「从未覆盖区间开头播放」，一律关闭一次；之后用户手动开启会保留。
+    if (!raw || raw.settingsRev !== SETTINGS_REV) {
+      merged.seekToUncovered = false;
+    }
+    merged.settingsRev = SETTINGS_REV;
     merged.enabled = Boolean(merged.enabled);
     merged.autoMute = Boolean(merged.autoMute);
     merged.skipCompleted = Boolean(merged.skipCompleted);
@@ -2961,7 +2968,7 @@
     });
     makeCheckbox('自动收起由脚本打开的目录抽屉', 'autoCloseDrawer');
     makeCheckbox('自动跳转到未完成的视频（章节页/已完成视频）', 'autoJumpUnfinished');
-    makeCheckbox('从有效记录未覆盖区间开头播放', 'seekToUncovered');
+    makeCheckbox('从有效记录未覆盖区间开头播放（会写 currentTime，可能导致进度不计入，不建议）', 'seekToUncovered');
     makeCheckbox('播完有效进度 <100% 时重播一次', 'replayIfIncomplete');
     makeCheckbox('异常/完成时显示页面标题前缀', 'titlePrefix', () => {
       if (!settings.titlePrefix) {
