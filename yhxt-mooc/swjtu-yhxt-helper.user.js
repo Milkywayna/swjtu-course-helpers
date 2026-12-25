@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         西南交通大学扬华学堂自动连播助手
 // @namespace    https://yhxt.swjtu.edu.cn/
-// @version      1.1.1
+// @version      1.2.0
 // @description  用于 OCS Desktop / ScriptCat / Tampermonkey 的扬华学堂课程视频与课件自动连播辅助脚本（不篡改进度、不自动答题、遇测验或异常自动暂停）
 // @author       Milkywayna
 // @license      LicenseRef-MITNC-1.0
@@ -37,7 +37,7 @@
 
   // ---- 常量与默认配置 ----
   const SCRIPT_NAME = '扬华学堂自动连播助手';
-  const SCRIPT_VERSION = '1.1.1';
+  const SCRIPT_VERSION = '1.2.0';
   const HOST_ID = 'swjtu-yhxt-helper-root';
   const STORAGE_PREFIX = 'swjtu_yhxt_helper:';
   const SETTINGS_KEY = 'settings_v1';
@@ -45,6 +45,14 @@
   const UI_STATE_KEY = 'ui_state_v1';
   const MAX_LOGS = 40;
   const ALLOWED_RATES = [1, 1.25, 1.5, 2];
+  // 留给平台 loadedmetadata -> session/start -> seek(resumePosition) -> play 的自然启动窗口
+  const VIDEO_STARTUP_SETTLE_MS = 1500;
+  const VIDEO_RECORD_READY_SETTLE_MS = 300;
+  // 服务端在 drawer 标记「已完成」后，额外等待 onVideoEnded 发送 session/finish("ended")
+  const POST_COMPLETE_SETTLE_MS = 1200;
+  const ENDED_POLL_MAX_MS = 15000;
+  // 切课/刷新期间 resourceInfo 尚未返回时页面会短暂显示「当前视频链接无效」，需持续足够久才判定为真无效
+  const INVALID_VIDEO_GRACE_MS = 6000;
 
   const DEFAULT_SETTINGS = {
     enabled: true,
@@ -251,6 +259,10 @@
     title: '',
     type: 'unknown', // 'video' | 'file' | 'empty' | 'invalid' | 'unknown'
     videoEl: null,
+    videoMountedAt: 0,
+    metadataLoadedAt: 0,
+    learningRecordSeenAt: 0,
+    durationMismatchWarned: false,
     endedHandled: false,
     endedWaiting: false,
     endedGraceDone: false,
@@ -271,6 +283,10 @@
     autoplayRetriedMuted: false,
     effectivePercent: null,
     progressText: '',
+    invalidFirstSeenAt: 0,
+    invalidFirstSeenKey: '',
+    emptyFirstSeenAt: 0,
+    emptyFirstSeenKey: '',
     invalidHandledKey: '',
     emptyHandledKey: '',
     previewFailHandledKey: '',
@@ -522,6 +538,10 @@
       currentLesson.title = '';
     }
     currentLesson.type = 'unknown';
+    currentLesson.videoMountedAt = 0;
+    currentLesson.metadataLoadedAt = 0;
+    currentLesson.learningRecordSeenAt = 0;
+    currentLesson.durationMismatchWarned = false;
     currentLesson.endedHandled = false;
     currentLesson.endedWaiting = false;
     currentLesson.endedGraceDone = false;
@@ -542,6 +562,10 @@
     currentLesson.autoplayRetriedMuted = false;
     currentLesson.effectivePercent = null;
     currentLesson.progressText = '';
+    currentLesson.invalidFirstSeenAt = 0;
+    currentLesson.invalidFirstSeenKey = '';
+    currentLesson.emptyFirstSeenAt = 0;
+    currentLesson.emptyFirstSeenKey = '';
     currentLesson.invalidHandledKey = '';
     currentLesson.emptyHandledKey = '';
     currentLesson.previewFailHandledKey = '';
@@ -782,6 +806,7 @@
       projects: 0,
       completed: 0,
       unfinished: 0,
+      unknown: 0,
       firstUnfinishedEl: null,
       firstUnfinishedTitle: '',
     };
@@ -801,6 +826,8 @@
       const st = parseLearningStatus(item);
       if (st.status === 'completed') {
         summary.completed += 1;
+      } else if (st.status === 'unknown') {
+        summary.unknown += 1;
       } else if (allowed) {
         summary.unfinished += 1;
         if (!summary.firstUnfinishedEl) {
@@ -819,6 +846,30 @@
     return summary;
   }
 
+  function detectCourseLoadErrorToast() {
+    const nodes = queryAll(document, '.el-message, .el-message--error, .el-notification');
+    for (const node of nodes) {
+      if (!isElementVisible(node)) continue;
+      const txt = textOf(node);
+      if (/参数错误|课程不存在|获取课程.*失败|获取章节.*失败/.test(txt)) {
+        return txt.slice(0, 60);
+      }
+    }
+    return '';
+  }
+
+  function checkCourseLoadErrorNotice() {
+    const errText = detectCourseLoadErrorToast();
+    if (!errText) return false;
+    if (runtime.routeType === 'course-chapter' && runtime.chapterStats && runtime.chapterStats.total > 0) {
+      return false;
+    }
+    const msg = `检测到平台返回「${errText}」（常见于旧链接参数失效或未从课程大厅进入），请关闭本页后回到「教学课堂」大厅重新点击「进入课堂」。`;
+    setNotice('warn', msg, 'course:load-error');
+    runtime.statusText = '课程加载异常（请从大厅重进）';
+    return true;
+  }
+
   function startFromFirstUnfinishedChapter() {
     if (runtime.routeType !== 'course-chapter') {
       addLog('当前不在课程章节页。', 'warn');
@@ -831,6 +882,12 @@
     const stats = parseChapterPageResources();
     runtime.chapterStats = stats;
     if (!stats.firstUnfinishedEl) {
+      if (stats.unknown > 0 && stats.completed === 0) {
+        addLog('章节学习状态全部显示为「--」（可能接口加载失败），已暂停自动跳转，请刷新或检查网络。', 'warn');
+        setNotice('warn', '章节学习状态加载异常（显示「--」），未执行自动跳转，请刷新后重试。', 'chapter:status-unknown');
+        renderStatus();
+        return false;
+      }
       addLog('未找到可学习的未完成资源（已自动排除项目节点与已完成条目）。', 'info');
       setNotice('success', '当前课程章节没有未完成的可学习资源。', 'chapter:done');
       renderStatus();
@@ -848,6 +905,7 @@
     if (runtime.safetyPaused || runtime.courseCompleted) return;
     const stats = runtime.chapterStats;
     if (!stats || stats.total === 0) return;
+    if (stats.unknown > 0 && stats.unfinished === 0 && stats.completed === 0) return;
     runtime.chapterAutoStartDone = true;
     if (!stats.firstUnfinishedEl) return;
     addLog('已启用「自动跳转未完成视频」，正在自动进入首个未完成资源。', 'info');
@@ -942,12 +1000,45 @@
     return textOf(root).includes('文件预览失败');
   }
 
+  function hasMiddleLoadingMask() {
+    const root = getMiddleContentRoot();
+    if (!root || root === document || isHelperNode(root)) return false;
+    const masks = queryAll(root, '.el-loading-mask');
+    for (const m of masks) {
+      if (isElementVisible(m)) return true;
+    }
+    return false;
+  }
+
   function parseEffectiveProgressPercent() {
     const el = document.querySelector('.video-learning-record__summary');
     if (!el) return null;
     const txt = textOf(el);
     const m = txt.match(/有效进度\s*(\d+(?:\.\d+)?)\s*%/);
     return m ? Number(m[1]) : null;
+  }
+
+  function parseLearningRecordScaleDuration() {
+    const scaleEl = document.querySelector('.video-learning-record__scale');
+    if (!scaleEl) return null;
+    const spans = queryAll(scaleEl, 'span');
+    const targetText = spans.length >= 2 ? textOf(spans[spans.length - 1]) : textOf(scaleEl);
+    const times = parseClockTimes(targetText);
+    return times.length ? times[times.length - 1] : null;
+  }
+
+  function checkDurationMismatch(video) {
+    if (!isVideoMetadataReady(video)) return false;
+    const scaleDur = parseLearningRecordScaleDuration();
+    if (scaleDur === null || scaleDur <= 0) return false;
+    if (Math.abs(scaleDur - video.duration) <= 5) return false;
+    if (!currentLesson.durationMismatchWarned) {
+      currentLesson.durationMismatchWarned = true;
+      const msg = `检测到平台记录总时长（${formatSeconds(scaleDur)}）与视频实际时长（${formatSeconds(video.duration)}）不一致，可能导致本节进度无法满 100%；请从「课程章节」重新进入本节或在对应页面刷新以校正。`;
+      addLog(msg, 'warn');
+      setNotice('warn', msg, 'video:duration-mismatch');
+    }
+    return true;
   }
 
   // ---- 有效播放区间（学习记录条）解析与「从未覆盖区间开头播放」 ----
@@ -1259,6 +1350,21 @@
     return parseLearningStatus(sel).status === 'completed';
   }
 
+  function hasSelectedNodeLearningStatus(panel) {
+    const targetPanel = panel || getDrawerPanel();
+    if (!targetPanel) return false;
+    const sel = targetPanel.querySelector('.custom-tree-node-content.is-selected');
+    return Boolean(sel && sel.querySelector('.learning-status'));
+  }
+
+  function getSelectedNodeStatusText(panel) {
+    const targetPanel = panel || getDrawerPanel();
+    if (!targetPanel) return '';
+    const sel = targetPanel.querySelector('.custom-tree-node-content.is-selected');
+    if (!sel) return '';
+    return parseLearningStatus(sel).text || '';
+  }
+
   function getSelectedNodeKey(panel) {
     const nodes = parseDrawerNodes(panel);
     const sel = nodes.find((n) => n.selected);
@@ -1484,6 +1590,7 @@
       clearNoticeByKeyPrefix('autoplay:');
       clearNoticeByKeyPrefix('drawer:');
       clearNoticeByKeyPrefix('course:');
+      clearNoticeByKeyPrefix('video:');
 
       if ((openedByScript || forceCloseDrawer) && settings.autoCloseDrawer) {
         closeDrawer(panel);
@@ -1502,6 +1609,27 @@
   }
 
   // ---- 视频播放控制与事件绑定 ----
+  function isVideoMetadataReady(video) {
+    return Boolean(
+      video &&
+        video.isConnected !== false &&
+        Number(video.readyState) >= 1 &&
+        Number.isFinite(video.duration) &&
+        video.duration > 0
+    );
+  }
+
+  function applyAutoMuteOnly(video) {
+    if (!video || video.isConnected === false) return;
+    if (settings.autoMute && !video.muted) {
+      try {
+        video.muted = true;
+      } catch (_err) {
+        // 忽略
+      }
+    }
+  }
+
   function applyPlaybackRate(video, rate) {
     if (!video) return;
     const targetRate = ALLOWED_RATES.includes(Number(rate)) ? Number(rate) : 1;
@@ -1514,18 +1642,69 @@
     }
   }
 
+  function canAttemptAutoplay(video, triggerReason) {
+    // 硬性保护：元数据尚未就绪时绝不提前调用 video.play()！
+    // 扬华学堂切课时 resetVideoProperties() 未清空 this.duration，若在 loadedmetadata 前触发 play，
+    // onVideoPlay 会携带上一节视频的旧 durationSeconds 创建新学习会话，导致本节进度永远无法满 100%。
+    if (!isVideoMetadataReady(video)) return false;
+
+    if (
+      triggerReason === 'user-resume' ||
+      triggerReason === 'pause-resume' ||
+      triggerReason === 'visible-again' ||
+      triggerReason === 'gap-replay'
+    ) {
+      return true;
+    }
+
+    const now = Date.now();
+    if (!currentLesson.metadataLoadedAt) {
+      currentLesson.metadataLoadedAt = now;
+    }
+    const hasRecord = Boolean(document.querySelector('.video-learning-record'));
+    if (hasRecord && !currentLesson.learningRecordSeenAt) {
+      currentLesson.learningRecordSeenAt = now;
+    }
+    if (currentLesson.learningRecordSeenAt) {
+      return now - currentLesson.learningRecordSeenAt >= VIDEO_RECORD_READY_SETTLE_MS;
+    }
+    return now - currentLesson.metadataLoadedAt >= VIDEO_STARTUP_SETTLE_MS;
+  }
+
+  function scheduleVideoStartupSettle(video, delayMs) {
+    if (!video || video.isConnected === false) return;
+    const epoch = runtime.lessonEpoch;
+    scheduleTimeout(() => {
+      if (
+        runtime.destroyed ||
+        epoch !== runtime.lessonEpoch ||
+        runtime.routeType !== 'viewResource' ||
+        !isAutomationActive() ||
+        runtime.isSwitching ||
+        currentLesson.endedWaiting ||
+        video.isConnected === false
+      ) {
+        return;
+      }
+      if (video.paused && !video.ended && canAttemptAutoplay(video, 'settle')) {
+        ensureVideoPlaying(video, 'settle');
+      } else {
+        scanViewResource();
+      }
+    }, Math.max(80, Number(delayMs) || VIDEO_STARTUP_SETTLE_MS + 50));
+  }
+
   function ensureVideoPlaying(video, triggerReason) {
     if (!video || video.isConnected === false) return;
     if (!isAutomationActive() || runtime.isSwitching || video.ended || currentLesson.endedWaiting) {
       return;
     }
 
-    if (settings.autoMute && !video.muted) {
-      try {
-        video.muted = true;
-      } catch (_err) {
-        // 忽略
-      }
+    applyAutoMuteOnly(video);
+
+    if (!isVideoMetadataReady(video)) {
+      runtime.statusText = '等待视频元数据加载...';
+      return;
     }
 
     applyPlaybackRate(video, settings.playbackRate);
@@ -1533,6 +1712,11 @@
     if (!video.paused) {
       currentLesson.autoplayBlocked = false;
       clearNoticeByKeyPrefix('autoplay:');
+      return;
+    }
+
+    if (!canAttemptAutoplay(video, triggerReason)) {
+      runtime.statusText = '等待平台建立学习会话...';
       return;
     }
 
@@ -1629,7 +1813,7 @@
     currentLesson.endedGraceDone = false;
     const epoch = runtime.lessonEpoch;
     const graceMs = Math.max(1000, Number(settings.endedDelaySec) * 1000);
-    const maxPollMs = 10000;
+    const maxPollMs = ENDED_POLL_MAX_MS;
 
     runtime.statusText = `播完缓冲中 (${settings.endedDelaySec}s)...`;
     addLog(
@@ -1652,67 +1836,92 @@
     }
     currentLesson.endedGraceDone = true;
 
-    // 第二阶段：缓冲期过后确认 .is-completed 或有效进度达标（必要时打开一次抽屉并最多轮询 10s）
+    // 第二阶段：始终优先通过章节抽屉的 .learning-status.is-completed 验证服务端已完成（completedFlag === "1"）
+    // 注意：.video-learning-record__summary 的「有效进度 100%」含前端乐观预测区间，不能替代服务端确认！
     let completedConfirmed = false;
+    let confirmedByServerBadge = false;
     let effectivePct = parseEffectiveProgressPercent();
     currentLesson.effectivePercent = effectivePct;
 
     let openedForCheck = false;
-    if (effectivePct !== null && effectivePct >= 100) {
+    let panel = getDrawerPanel();
+    if (!panel) {
+      const res = await openDrawerIfNeeded();
+      if (
+        runtime.destroyed ||
+        epoch !== runtime.lessonEpoch ||
+        !isAutomationActive() ||
+        runtime.isSwitching
+      ) {
+        if (res.openedByScript && settings.autoCloseDrawer && res.panel) {
+          closeDrawer(res.panel);
+        }
+        currentLesson.endedWaiting = false;
+        return;
+      }
+      openedForCheck = res.openedByScript;
+      panel = res.panel;
+    }
+
+    const hasServerBadge = Boolean(panel && hasSelectedNodeLearningStatus(panel));
+    if (panel && isCurrentNodeCompleted(panel)) {
+      completedConfirmed = true;
+      confirmedByServerBadge = true;
+    } else if (!hasServerBadge && effectivePct !== null && effectivePct >= 100) {
+      // 仅当抽屉不可用或节点无状态徽标（如教师视角）时，才回退到有效进度判定
       completedConfirmed = true;
     } else {
-      let panel = getDrawerPanel();
-      if (!panel) {
-        const res = await openDrawerIfNeeded();
+      const pollDeadline = Date.now() + maxPollMs;
+      runtime.statusText = '等待服务端确认已完成...';
+      renderStatus();
+      while (Date.now() < pollDeadline) {
+        effectivePct = parseEffectiveProgressPercent();
+        currentLesson.effectivePercent = effectivePct;
+        const p = getDrawerPanel();
+        if (p && isCurrentNodeCompleted(p)) {
+          completedConfirmed = true;
+          confirmedByServerBadge = true;
+          break;
+        }
+        if ((!p || !hasSelectedNodeLearningStatus(p)) && effectivePct !== null && effectivePct >= 100) {
+          completedConfirmed = true;
+          break;
+        }
+        const pollOk = await sleepManaged(1000);
         if (
+          !pollOk ||
           runtime.destroyed ||
           epoch !== runtime.lessonEpoch ||
           !isAutomationActive() ||
           runtime.isSwitching
         ) {
-          if (res.openedByScript && settings.autoCloseDrawer && res.panel) {
-            closeDrawer(res.panel);
+          if (openedForCheck && settings.autoCloseDrawer) {
+            closeDrawer(getDrawerPanel());
           }
           currentLesson.endedWaiting = false;
           return;
         }
-        openedForCheck = res.openedByScript;
-        panel = res.panel;
       }
+    }
 
-      if (panel && isCurrentNodeCompleted(panel)) {
-        completedConfirmed = true;
-      } else {
-        const pollDeadline = Date.now() + maxPollMs;
-        runtime.statusText = '等待服务端确认已完成...';
-        renderStatus();
-        while (Date.now() < pollDeadline) {
-          effectivePct = parseEffectiveProgressPercent();
-          currentLesson.effectivePercent = effectivePct;
-          const p = getDrawerPanel();
-          if (p && isCurrentNodeCompleted(p)) {
-            completedConfirmed = true;
-            break;
-          }
-          if (effectivePct !== null && effectivePct >= 100) {
-            completedConfirmed = true;
-            break;
-          }
-          const pollOk = await sleepManaged(1000);
-          if (
-            !pollOk ||
-            runtime.destroyed ||
-            epoch !== runtime.lessonEpoch ||
-            !isAutomationActive() ||
-            runtime.isSwitching
-          ) {
-            if (openedForCheck && settings.autoCloseDrawer) {
-              closeDrawer(getDrawerPanel());
-            }
-            currentLesson.endedWaiting = false;
-            return;
-          }
+    // 抽屉刚变为「已完成」时，平台 onVideoEnded 紧接着还会发送 session/finish("ended")，额外留出 1.2s 收尾
+    if (completedConfirmed && confirmedByServerBadge) {
+      runtime.statusText = '服务端已确认完成，收尾缓冲中...';
+      addLog('服务端已确认本节「已完成」，额外等待 1.2s 让 session/finish("ended") 完成。', 'success');
+      renderStatus();
+      const settleOk = await sleepManaged(POST_COMPLETE_SETTLE_MS);
+      if (
+        !settleOk ||
+        runtime.destroyed ||
+        epoch !== runtime.lessonEpoch ||
+        !isAutomationActive() ||
+        runtime.isSwitching
+      ) {
+        if (openedForCheck && settings.autoCloseDrawer) {
+          closeDrawer(getDrawerPanel());
         }
+        currentLesson.endedWaiting = false;
+        return;
       }
     }
 
@@ -1731,9 +1940,19 @@
 
     effectivePct = parseEffectiveProgressPercent();
     currentLesson.effectivePercent = effectivePct;
+    const scaleDur = parseLearningRecordScaleDuration();
+    const hasDurMismatch =
+      scaleDur !== null &&
+      Number.isFinite(video.duration) &&
+      video.duration > 0 &&
+      Math.abs(scaleDur - video.duration) > 5;
+    const badgeText = getSelectedNodeStatusText(getDrawerPanel());
 
     if (!completedConfirmed && effectivePct !== null && effectivePct < 100) {
-      const warnMsg = `视频已播完，但有效进度仅 ${effectivePct}%（<100%），可能存在拖动跳过或心跳延迟。`;
+      const mismatchNote = hasDurMismatch
+        ? `（平台记录总时长 ${formatSeconds(scaleDur)} 与视频实际时长 ${formatSeconds(video.duration)} 不一致，从「课程章节」重新进入本节即可校正）`
+        : '（可能存在拖动跳过、页面隐藏或心跳延迟）';
+      const warnMsg = `视频已播完，但有效进度仅 ${effectivePct}%（<100%，目录状态：${badgeText || '未完成'}）${mismatchNote}。`;
       addLog(warnMsg, 'warn');
       setNotice('warn', warnMsg, 'video:incomplete');
 
@@ -1757,7 +1976,7 @@
         } catch (_err) {
           // 忽略
         }
-        ensureVideoPlaying(video, 'user-resume');
+        ensureVideoPlaying(video, 'gap-replay');
         renderStatus();
         return;
       }
@@ -1783,7 +2002,10 @@
       }
       addLog('按当前设置继续切换下一节（可在设置中开启「未满100%时重播一次」）。', 'info');
     } else if (!completedConfirmed) {
-      addLog('等待已完成标记已达上限（10s），将尝试继续切换下一节。', 'warn');
+      addLog(
+        `等待服务端「已完成」标记已达上限（${Math.round(maxPollMs / 1000)}s，当前目录状态：${badgeText || '未知'}），将尝试继续切换下一节。`,
+        'warn'
+      );
     }
 
     currentLesson.endedWaiting = false;
@@ -1801,8 +2023,13 @@
       currentLesson.type = 'video';
       currentLesson.title = getCurrentDisplayTitle();
       currentLesson.key = getLessonSignature();
+      currentLesson.videoMountedAt = Date.now();
+      clearNoticeByKeyPrefix('video:invalid');
       addLog(`检测到新视频元素挂载：${currentLesson.title || '未命名视频'}`, 'info');
     }
+
+    // 先仅静音（不会触发 play 事件，且能让平台自身的 autoplay / videoPlayer.play() 直接成功）
+    applyAutoMuteOnly(video);
 
     video.addEventListener('loadedmetadata', () => {
       if (video.isConnected === false || runtime.routeType !== 'viewResource') return;
@@ -1812,18 +2039,21 @@
         currentLesson.type = 'video';
         currentLesson.title = getCurrentDisplayTitle();
         currentLesson.key = getLessonSignature();
+        currentLesson.videoMountedAt = Date.now();
       }
       if (newSrc) currentLesson.videoSrc = newSrc;
+      currentLesson.metadataLoadedAt = Date.now();
+      applyAutoMuteOnly(video);
       applyPlaybackRate(video, settings.playbackRate);
       if (isAutomationActive()) {
-        ensureVideoPlaying(video, 'loadedmetadata');
+        scheduleVideoStartupSettle(video, VIDEO_STARTUP_SETTLE_MS + 50);
       }
       renderStatus();
     });
 
     video.addEventListener('canplay', () => {
       if (video.isConnected === false || runtime.routeType !== 'viewResource') return;
-      if (isAutomationActive() && video.paused && !video.ended) {
+      if (isAutomationActive() && video.paused && !video.ended && canAttemptAutoplay(video, 'canplay')) {
         ensureVideoPlaying(video, 'canplay');
       }
     });
@@ -1840,7 +2070,17 @@
 
     video.addEventListener('pause', () => {
       if (video.isConnected === false || runtime.routeType !== 'viewResource') return;
-      if (!isAutomationActive() || video.ended || runtime.isSwitching || currentLesson.endedWaiting) {
+      if (
+        !isAutomationActive() ||
+        video.ended ||
+        runtime.isSwitching ||
+        currentLesson.endedWaiting ||
+        !isVideoMetadataReady(video)
+      ) {
+        renderStatus();
+        return;
+      }
+      if (Number.isFinite(video.duration) && video.duration > 0 && video.currentTime >= video.duration - 1) {
         renderStatus();
         return;
       }
@@ -1860,8 +2100,12 @@
           !video.paused ||
           video.ended ||
           runtime.isSwitching ||
-          document.hidden
+          document.hidden ||
+          !isVideoMetadataReady(video)
         ) {
+          return;
+        }
+        if (Number.isFinite(video.duration) && video.duration > 0 && video.currentTime >= video.duration - 1) {
           return;
         }
         ensureVideoPlaying(video, 'pause-resume');
@@ -1908,10 +2152,21 @@
       }
     });
 
-    // 立即尝试初始化播放状态
-    applyPlaybackRate(video, settings.playbackRate);
-    if (isAutomationActive()) {
-      ensureVideoPlaying(video, 'mount');
+    // 若挂载时元数据已就绪（例如测试夹具或已缓存视频），记录就绪时刻并安排启动兜底；
+    // 若 readyState === 0 则绝对等待 loadedmetadata，绝不提前调用 play()！
+    if (isVideoMetadataReady(video)) {
+      currentLesson.metadataLoadedAt = Date.now();
+      applyPlaybackRate(video, settings.playbackRate);
+      if (isAutomationActive()) {
+        if (document.querySelector('.video-learning-record')) {
+          currentLesson.learningRecordSeenAt = Date.now();
+          scheduleVideoStartupSettle(video, VIDEO_RECORD_READY_SETTLE_MS + 50);
+        } else {
+          scheduleVideoStartupSettle(video, VIDEO_STARTUP_SETTLE_MS + 50);
+        }
+      }
+    } else if (isAutomationActive()) {
+      runtime.statusText = '等待视频元数据加载...';
     }
   }
 
@@ -2017,39 +2272,78 @@
     if (!isAutomationActive() || runtime.isSwitching) return false;
 
     const sig = getLessonSignature() || getCurrentDisplayTitle() || 'unknown';
+    const loadingNow = hasMiddleLoadingMask();
 
     if (hasEmptyChapterState()) {
+      if (loadingNow) {
+        currentLesson.emptyFirstSeenAt = 0;
+        runtime.statusText = '等待资源加载...';
+        return true;
+      }
+      const now = Date.now();
+      if (currentLesson.emptyFirstSeenKey !== sig || !currentLesson.emptyFirstSeenAt) {
+        currentLesson.emptyFirstSeenKey = sig;
+        currentLesson.emptyFirstSeenAt = now;
+        runtime.statusText = '等待章节资源加载...';
+        const epoch = runtime.lessonEpoch;
+        scheduleTimeout(() => {
+          if (epoch === runtime.lessonEpoch && runtime.routeType === 'viewResource') {
+            scanViewResource();
+          }
+        }, INVALID_VIDEO_GRACE_MS + 100);
+        return true;
+      }
+      if (now - currentLesson.emptyFirstSeenAt < INVALID_VIDEO_GRACE_MS) {
+        runtime.statusText = '等待章节资源加载...';
+        return true;
+      }
       currentLesson.type = 'empty';
       runtime.statusText = '空章节，准备跳过';
       if (currentLesson.emptyHandledKey !== sig) {
         currentLesson.emptyHandledKey = sig;
-        addLog('检测到空章节/「暂无关联资源」，即将跳过并切换下一节。', 'warn');
-        const epoch = runtime.lessonEpoch;
-        scheduleTimeout(() => {
-          if (epoch === runtime.lessonEpoch && isAutomationActive() && hasEmptyChapterState()) {
-            advanceToNextLesson('empty-chapter', { skipCurrent: true });
-          }
-        }, 1000);
+        addLog('持续检测到空章节/「暂无关联资源」，即将跳过并切换下一节。', 'warn');
+        advanceToNextLesson('empty-chapter', { skipCurrent: true });
       }
       return true;
     }
+    currentLesson.emptyFirstSeenAt = 0;
 
     if (hasInvalidVideoError()) {
+      // 扬华学堂切课/刷新期间 resourceInfo 尚未返回时 videoPreviewUrl 为空，会短暂渲染「当前视频链接无效，无法播放！」
+      // 必须持续超过 INVALID_VIDEO_GRACE_MS (6s) 且无 <video> 与 loading 遮罩，才确认是真无效视频，避免误跳过和误报黄条。
+      if (loadingNow) {
+        currentLesson.invalidFirstSeenAt = 0;
+        runtime.statusText = '等待视频资源加载...';
+        return true;
+      }
+      const now = Date.now();
+      if (currentLesson.invalidFirstSeenKey !== sig || !currentLesson.invalidFirstSeenAt) {
+        currentLesson.invalidFirstSeenKey = sig;
+        currentLesson.invalidFirstSeenAt = now;
+        runtime.statusText = '等待视频资源加载...';
+        const epoch = runtime.lessonEpoch;
+        scheduleTimeout(() => {
+          if (epoch === runtime.lessonEpoch && runtime.routeType === 'viewResource') {
+            scanViewResource();
+          }
+        }, INVALID_VIDEO_GRACE_MS + 100);
+        return true;
+      }
+      if (now - currentLesson.invalidFirstSeenAt < INVALID_VIDEO_GRACE_MS) {
+        runtime.statusText = '等待视频资源加载...';
+        return true;
+      }
       currentLesson.type = 'invalid';
       runtime.statusText = '视频链接无效，准备跳过';
       if (currentLesson.invalidHandledKey !== sig) {
         currentLesson.invalidHandledKey = sig;
-        addLog('检测到「当前视频链接无效，无法播放！」，即将记录跳过并切换下一节。', 'warn');
+        addLog('持续 6s 检测到「当前视频链接无效，无法播放！」，即将记录跳过并切换下一节。', 'warn');
         setNotice('warn', '当前视频链接无效，已自动跳过并继续寻找下一节。', 'video:invalid');
-        const epoch = runtime.lessonEpoch;
-        scheduleTimeout(() => {
-          if (epoch === runtime.lessonEpoch && isAutomationActive() && hasInvalidVideoError()) {
-            advanceToNextLesson('invalid-video', { skipCurrent: true });
-          }
-        }, 1000);
+        advanceToNextLesson('invalid-video', { skipCurrent: true });
       }
       return true;
     }
+    currentLesson.invalidFirstSeenAt = 0;
 
     if (hasPreviewFailure()) {
       runtime.statusText = '文件预览失败';
@@ -2082,11 +2376,19 @@
   function maybeJumpFromCompletedVideo(video) {
     if (!settings.autoJumpUnfinished || !settings.skipCompleted) return false;
     if (currentLesson.completedJumpChecked || runtime.isSwitching) return false;
+    if (!isVideoMetadataReady(video)) return false;
     const pct = parseEffectiveProgressPercent();
     if (pct === null) return false;
     currentLesson.completedJumpChecked = true;
     if (pct < 100 || video.ended || currentLesson.endedHandled) return false;
-    if (video.currentTime > 5) return false;
+    if (video.duration <= 10 || video.currentTime > 5) return false;
+    // 防止 99.6% 四舍五入为 100% 但实际未覆盖完时被误跳过
+    const rec = parseVideoRecord(video.duration);
+    if (rec.recordPoint !== null && rec.recordPoint < video.duration - 2) return false;
+    const openPanel = getDrawerPanel();
+    if (openPanel && hasSelectedNodeLearningStatus(openPanel) && !isCurrentNodeCompleted(openPanel)) {
+      return false;
+    }
     addLog(`当前视频有效进度已 ${pct}%，自动跳转到下一个未完成资源。`, 'info');
     advanceToNextLesson('jump-unfinished');
     return true;
@@ -2103,6 +2405,9 @@
 
     const video = findActiveVideo();
     if (video) {
+      currentLesson.invalidFirstSeenAt = 0;
+      currentLesson.emptyFirstSeenAt = 0;
+      clearNoticeByKeyPrefix('video:invalid');
       bindVideoElement(video);
       if (currentLesson.videoEl !== video) {
         currentLesson.videoEl = video;
@@ -2110,12 +2415,23 @@
       const nextTitle = getCurrentDisplayTitle();
       if (nextTitle) currentLesson.title = nextTitle;
       currentLesson.effectivePercent = parseEffectiveProgressPercent();
+
+      // 若学习记录条刚刚出现（说明 session/start 已返回），安排 300ms 后的播放兜底检查
+      if (document.querySelector('.video-learning-record') && !currentLesson.learningRecordSeenAt) {
+        currentLesson.learningRecordSeenAt = Date.now();
+        if (isAutomationActive() && video.paused && !video.ended && isVideoMetadataReady(video)) {
+          scheduleVideoStartupSettle(video, VIDEO_RECORD_READY_SETTLE_MS + 50);
+        }
+      }
+
+      checkDurationMismatch(video);
+
       if (isAutomationActive() && !currentLesson.endedWaiting && !runtime.isSwitching) {
         if (maybeJumpFromCompletedVideo(video)) {
           renderStatus();
           return;
         }
-        if (settings.seekToUncovered && !currentLesson.gapSeekDone && !video.ended) {
+        if (settings.seekToUncovered && !currentLesson.gapSeekDone && !video.ended && isVideoMetadataReady(video)) {
           if (video.currentTime > 20) {
             currentLesson.gapSeekDone = true;
           } else {
@@ -2252,7 +2568,9 @@
       stopDomObserver();
       runtime.noticeHasChapterBtn = Boolean(findCourseChapterMenuTarget());
       runtime.statusText = '课程空间（请进入章节）';
-      setNotice('info', '请点击页面菜单中的「课程章节」（或下方按钮）进入资源列表。', 'route:notice');
+      if (!checkCourseLoadErrorNotice()) {
+        setNotice('info', '请点击页面菜单中的「课程章节」（或下方按钮）进入资源列表。', 'route:notice');
+      }
       if (isInitial || prevRouteType !== info.type) {
         addLog('已进入课程空间，请前往「课程章节」。', 'info');
       }
@@ -2260,11 +2578,13 @@
       stopDomObserver();
       runtime.chapterStats = parseChapterPageResources();
       runtime.statusText = '课程章节页';
-      setNotice(
-        'info',
-        `已识别未完成可学资源 ${runtime.chapterStats.unfinished} 项（已排除项目 ${runtime.chapterStats.projects} 项）。点击下方按钮即可从首个未完成资源开始。`,
-        'route:chapter'
-      );
+      if (!checkCourseLoadErrorNotice()) {
+        setNotice(
+          'info',
+          `已识别未完成可学资源 ${runtime.chapterStats.unfinished} 项（已排除项目 ${runtime.chapterStats.projects} 项）。点击下方按钮即可从首个未完成资源开始。`,
+          'route:chapter'
+        );
+      }
       if (isInitial || prevRouteType !== info.type) {
         addLog(
           `课程章节统计：总计 ${runtime.chapterStats.total}，未完成可学 ${runtime.chapterStats.unfinished}，已完成 ${runtime.chapterStats.completed}，项目 ${runtime.chapterStats.projects}。`,
@@ -2334,13 +2654,19 @@
 
     if (runtime.routeType === 'course-chapter') {
       runtime.chapterStats = parseChapterPageResources();
-      maybeAutoStartFromChapter();
+      if (!checkCourseLoadErrorNotice()) {
+        clearNoticeByKeyPrefix('course:load-error');
+        maybeAutoStartFromChapter();
+      }
       renderStatus();
     } else if (runtime.routeType === 'course-notice') {
       const hasBtn = Boolean(findCourseChapterMenuTarget());
       if (hasBtn !== runtime.noticeHasChapterBtn) {
         runtime.noticeHasChapterBtn = hasBtn;
         renderActions();
+      }
+      if (checkCourseLoadErrorNotice()) {
+        renderStatus();
       }
     } else if (runtime.routeType === 'viewResource') {
       scanViewResource();
@@ -2389,8 +2715,11 @@
       learningRecord: (() => {
         const dur = video && Number.isFinite(video.duration) ? video.duration : 0;
         const rec = parseVideoRecord(dur);
+        const scaleDuration = parseLearningRecordScaleDuration();
         return {
           recordPoint: rec.recordPoint,
+          scaleDuration,
+          durationMismatch: Boolean(scaleDuration && dur > 0 && Math.abs(scaleDuration - dur) > 5),
           firstUncoveredStart: video ? getFirstUncoveredStart(video) : null,
           covered: rec.covered.map((x) => x.map((v) => Number(v.toFixed(1)))),
           gaps: rec.gaps,

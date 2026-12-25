@@ -672,7 +672,7 @@ await test('Video: auto-mutes and plays; handles NotAllowedError muted retry & p
   };
 
   const hookA = loadUserscript(envA);
-  await envA.clock.advanceBy(200);
+  await envA.clock.advanceBy(1800);
   assert.equal(attemptsA, 2, 'Expected retry after muted on NotAllowedError');
   assert.equal(vA.muted, true);
   assert.equal(vA.paused, false);
@@ -692,7 +692,7 @@ await test('Video: auto-mutes and plays; handles NotAllowedError muted retry & p
   vB._playHandler = () => Promise.reject(new DOMException('Still blocked', 'NotAllowedError'));
 
   const hookB = loadUserscript(envB);
-  await envB.clock.advanceBy(200);
+  await envB.clock.advanceBy(1800);
   assert.equal(vB.muted, true, 'Default autoMute must mute video');
   assert.equal(hookB.getState().currentLesson.autoplayBlocked, true);
   assert.ok(hookB.getState().notice?.text.includes('手动点击'));
@@ -743,7 +743,7 @@ await test('Video: ended waits grace period, opens v-if drawer, expands collapse
   const v1 = scene.initialEl;
   const initialHref = env.location.href;
   const hook = loadUserscript(env);
-  await env.clock.advanceBy(200);
+  await env.clock.advanceBy(1800);
   assert.equal(v1.muted, true);
   assert.equal(v1.paused, false);
   assert.equal(scene.isDrawerOpen(), false);
@@ -756,10 +756,10 @@ await test('Video: ended waits grace period, opens v-if drawer, expands collapse
   assert.equal(scene.clicks.length, 0, 'Must NOT switch before grace period (3.5s)');
   assert.equal(scene.drawerOpenClicks.length, 0, 'Must wait grace period before opening drawer');
 
-  // After grace period completes -> mark completed & verify switch
+  // After grace period completes -> mark completed & allow 1.2s post-complete session/finish settle
   await env.clock.advanceBy(1200);
   scene.setNodeStatus('第1节 当前视频', 'completed');
-  await env.clock.advanceBy(2500);
+  await env.clock.advanceBy(3500);
 
   assert.equal(scene.drawerOpenClicks.length, 1, 'Expected drawer to be opened via .chapter-float-btn');
   assert.ok(scene.expandClicks.includes('第二章 进阶'), 'Expected collapsed expand-icon to be clicked');
@@ -775,8 +775,8 @@ await test('Video: ended waits grace period, opens v-if drawer, expands collapse
   assert.ok(v2, 'Expected second <video> to be mounted');
   assert.equal(v1.seekWrites.length + v2.seekWrites.length, 0, 'Must NEVER write video.currentTime');
 
-  // Wait a tick and ensure v2 starts playing muted via MutationObserver/watchdog
-  await env.clock.advanceBy(1600);
+  // Wait startup settle and ensure v2 starts playing muted via MutationObserver/settle
+  await env.clock.advanceBy(1800);
   assert.equal(v2.muted, true);
   assert.equal(v2.paused, false);
   hook.destroy();
@@ -809,6 +809,7 @@ await test('Video: remount (:key destroy/recreate) binds new listener without du
   await env.clock.advanceBy(200);
   assert.equal(v2.listenerCount('ended'), 1, 'MutationObserver must bind new <video> once');
   assert.equal(v2.muted, true);
+  await env.clock.advanceBy(1700);
   assert.equal(v2.paused, false);
 
   // Trigger ended on STALE v1 -> must be ignored!
@@ -835,7 +836,8 @@ await test('Video: invalid video error skips without infinite loop', async () =>
     },
   });
   const hook = loadUserscript(env);
-  await env.clock.advanceBy(8000);
+  // Each genuinely invalid video now waits 6s grace before skipping (so 2 consecutive take ~13-14s)
+  await env.clock.advanceBy(16000);
   assert.equal(scene.clicks.length, 1, 'Should skip from invalid1 to invalid2 exactly once');
   assert.equal(hook.getState().courseCompleted, true, 'Must stop cleanly instead of looping');
   assert.equal(hook.getState().skippedKeys.length, 2);
@@ -1113,10 +1115,10 @@ await test('Video: effective progress <100% logs warning and advances by default
     },
   });
   const hook = loadUserscript(env);
-  await env.clock.advanceBy(200);
+  await env.clock.advanceBy(1800);
   scene.initialEl.simulateEnded();
-  // Grace period 3.5s + 10s poll max
-  await env.clock.advanceBy(16000);
+  // Grace period 3.5s + 15s server badge poll max
+  await env.clock.advanceBy(21000);
   assert.ok(hook.getLogs().some((l) => l.level === 'warn' && l.message.includes('62%')));
   assert.equal(scene.clicks.length, 1);
   assert.equal(scene.clicks[0].title, '下一节');
@@ -1194,10 +1196,10 @@ await test('Video: ended with <100% and uncovered interval seeks back to its sta
     ],
   });
   const hook = loadUserscript(env);
-  await env.clock.advanceBy(300);
+  await env.clock.advanceBy(600);
   const v = scene.initialEl;
   v.simulateEnded();
-  await env.clock.advanceBy(16000);
+  await env.clock.advanceBy(21000);
   assert.ok(v.seekWrites.length >= 2, 'Expected a seek back after ended');
   assert.ok(Math.abs(v.seekWrites[v.seekWrites.length - 1].to - 30) < 1);
   assert.equal(scene.clicks.length, 0, 'Must not advance while replaying the uncovered interval');
@@ -1309,7 +1311,7 @@ await test('Edge: dynamic CAPTCHA dialog inside viewResource pauses automation s
   hook.destroy();
 });
 
-await test('Edge: post-switch scheduleViewScan mutes & plays new video well under 1.5s watchdog', async () => {
+await test('Edge: post-switch scheduleViewScan mutes immediately and plays after startup settle', async () => {
   const env = createBrowserEnv({
     url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=97',
   });
@@ -1332,7 +1334,205 @@ await test('Edge: post-switch scheduleViewScan mutes & plays new video well unde
   await env.clock.advanceBy(200);
   assert.ok(v2, 'Expected v2 mounted');
   assert.equal(v2.muted, true, 'v2 should be muted promptly after switch');
-  assert.equal(v2.paused, false, 'v2 should start playing promptly without waiting 1500ms');
+  assert.equal(v2.paused, true, 'v2 should wait for session/start settle window before fallback play()');
+  await env.clock.advanceBy(1600);
+  assert.equal(v2.paused, false, 'v2 should start playing after startup settle window');
+  hook.destroy();
+});
+
+await test('Regression: NEVER calls play() while readyState === 0 / duration NaN (prevents stale durationSeconds bug)', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=101',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: '第3讲 葛昌纯-两弹一星精神02',
+    treeSpec: [{ kind: 'video', title: '第3讲 葛昌纯-两弹一星精神02', status: 'unstarted' }],
+  });
+  const v = scene.initialEl;
+  // Simulate freshly-mounted Chromium <video> before loadedmetadata fires
+  v.readyState = 0;
+  v.duration = NaN;
+
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(5000);
+  assert.equal(v.muted, true, 'Must still mute early so native autoplay succeeds');
+  assert.equal(v.playCalls.length, 0, 'Must NEVER call play() before loadedmetadata (readyState === 0)');
+
+  // Now simulate browser firing loadedmetadata with real 440s (07:20) duration
+  v.simulateLoadedMetadata(440);
+  await env.clock.advanceBy(500);
+  assert.equal(v.playCalls.length, 0, 'Must still give site session/start settle window before fallback play()');
+  await env.clock.advanceBy(1300);
+  assert.equal(v.playCalls.length, 1, 'Expected fallback play() after loadedmetadata + settle');
+  assert.equal(v.paused, false);
+  hook.destroy();
+});
+
+await test('Regression: ended does NOT trust optimistic client-side 100% — waits for drawer .is-completed + 1.2s finish settle', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=102',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: '当前视频',
+    effectivePercent: 100, // client-side optimistic 100%!
+    recordPoint: '02:00',
+    initialSelectedIndex: 0,
+    treeSpec: [
+      { kind: 'video', title: '当前视频', status: 'progress', progressPct: 91 }, // server NOT yet completedFlag="1"
+      { kind: 'video', title: '下一节视频', status: 'unstarted' },
+    ],
+    onSelectNode(rec, { renderMiddle }) {
+      renderMiddle({ mode: 'video', title: rec.spec.title });
+    },
+  });
+  const v = scene.initialEl;
+  // Move past 5s so maybeJumpFromCompletedVideo does not fire
+  v._currentTime = 119;
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(400);
+
+  v.simulateEnded();
+  // Even after 3.5s grace + 2s (5.5s total), server drawer badge is STILL 进度 91% -> MUST NOT switch!
+  await env.clock.advanceBy(5500);
+  assert.equal(scene.clicks.length, 0, 'Must NOT trust optimistic 100% effectivePercent before server marks .is-completed');
+  assert.equal(scene.isDrawerOpen(), true, 'Must open drawer to poll .is-completed');
+
+  // Now server heartbeat returns completedFlag="1" -> drawer becomes .is-completed
+  scene.setNodeStatus('当前视频', 'completed');
+  // 500ms after poll sees .is-completed, still within 1.2s POST_COMPLETE_SETTLE_MS -> must still wait for session/finish("ended")
+  await env.clock.advanceBy(1100);
+  assert.equal(scene.clicks.length, 0, 'Must allow 1.2s post-complete settle for session/finish("ended")');
+
+  // After 1.2s settle completes -> advances cleanly
+  await env.clock.advanceBy(2000);
+  assert.equal(scene.clicks.length, 1, 'Expected advance after server .is-completed + finish settle');
+  assert.equal(scene.clicks[0].title, '下一节视频');
+  hook.destroy();
+});
+
+await test('Regression: transient "当前视频链接无效" during resourceInfo load (<6s) does NOT warn or skip once <video> mounts', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=103',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'invalid',
+    initialTitle: '正常加载的视频',
+    initialSelectedIndex: 0,
+    treeSpec: [
+      { kind: 'video', title: '正常加载的视频', status: 'unstarted' },
+      { kind: 'video', title: '下一节', status: 'unstarted' },
+    ],
+  });
+  const hook = loadUserscript(env);
+  // Wait 2.5s (< 6s grace) while getResourceInfo() is still in flight
+  await env.clock.advanceBy(2500);
+  assert.equal(scene.clicks.length, 0, 'Must NOT skip transient invalid text within 6s');
+  assert.equal(hook.getState().skippedKeys.length, 0, 'Must NOT blacklist lesson during loading');
+  assert.notEqual(hook.getState().notice?.key, 'video:invalid', 'Must NOT show scary yellow invalid notice during brief load');
+
+  // Now getResourceInfo() returns and <video> mounts!
+  const v = scene.renderMiddle({ mode: 'video', title: '正常加载的视频', src: 'https://yhxt.swjtu.edu.cn/mock/ok.mp4' });
+  await env.clock.advanceBy(2000);
+  assert.equal(scene.clicks.length, 0, 'Must NOT skip after <video> mounted');
+  assert.equal(v.muted, true);
+  assert.equal(v.paused, false);
+  hook.destroy();
+});
+
+await test('Regression: detects scale duration vs video.duration mismatch (08:05 vs 07:20) and reports in diagnostics', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=104',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: '时长不一致视频',
+    effectivePercent: 91,
+    recordPoint: '07:20',
+    treeSpec: [{ kind: 'video', title: '时长不一致视频', status: 'progress', progressPct: 91 }],
+  });
+  scene.initialEl.duration = 440; // 07:20
+  const rec = env.document.querySelector('.video-learning-record');
+  const scale = env.document.createElement('div');
+  scale.className = 'video-learning-record__scale';
+  const s1 = env.document.createElement('span');
+  s1.textContent = '00:00';
+  const s2 = env.document.createElement('span');
+  s2.textContent = '08:05'; // 485s stale scale!
+  scale.appendChild(s1);
+  scale.appendChild(s2);
+  rec.appendChild(scale);
+
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(500);
+  assert.ok(hook.getLogs().some((l) => l.level === 'warn' && l.message.includes('08:05') && l.message.includes('07:20')));
+  const { shadow } = getShadowPanel(env);
+  const diagBtn = findButtonByText(shadow, '复制 DOM 诊断信息');
+  assert.ok(diagBtn);
+  diagBtn.click();
+  await env.clock.flushMicrotasks();
+  assert.equal(env.clipboardWrites.length, 1);
+  const diag = JSON.parse(env.clipboardWrites[0]);
+  assert.equal(diag.learningRecord.scaleDuration, 485);
+  assert.equal(diag.learningRecord.durationMismatch, true);
+  hook.destroy();
+});
+
+await test('Regression: course-chapter guards against "--" status API failure and warns on 参数错误/课程不存在', async () => {
+  // Case A: all statuses are "--" -> must NOT auto-click
+  const envA = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/course-chapter?lessonId=105',
+  });
+  const clickedA = [];
+  envA.document.body.innerHTML = `
+    <div class="chapter-list">
+      <div class="resource-item" id="u1">
+        <span class="resource-label"><div class="resource-icon video-icon"></div><div class="line-clamp-1 fs14">视频1</div></span>
+        <span class="learning-status">--</span>
+      </div>
+    </div>`;
+  envA.document.getElementById('u1').addEventListener('click', () => clickedA.push('u1'));
+  const hookA = loadUserscript(envA);
+  await envA.clock.advanceBy(3500);
+  assert.deepEqual(clickedA, [], 'Must NOT auto-click when status API failed ("--")');
+  assert.equal(hookA.getState().chapterStats.unknown, 1);
+  assert.equal(hookA.getState().chapterStats.unfinished, 0);
+  hookA.destroy();
+
+  // Case B: 0 items + "课程不存在" toast -> shows actionable reload-from-lobby guidance
+  const envB = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/course-chapter?lessonId=bad_DES',
+  });
+  envB.document.body.innerHTML = `
+    <div class="chapter-list"></div>
+    <div class="el-message el-message--error">课程不存在</div>`;
+  const hookB = loadUserscript(envB);
+  await envB.clock.advanceBy(300);
+  assert.equal(hookB.getState().notice?.key, 'course:load-error');
+  assert.ok(hookB.getState().notice?.text.includes('课程不存在'));
+  assert.ok(hookB.getState().notice?.text.includes('进入课堂'));
+  hookB.destroy();
+});
+
+await test('Regression: does NOT falsely auto-jump on rounded 100% effectivePercent when recordPoint < duration - 2', async () => {
+  const env = createBrowserEnv({
+    url: 'https://yhxt.swjtu.edu.cn/study/webcourse/viewResource?type=video&lessonId=106',
+  });
+  const scene = setupViewResourceShell(env, {
+    initialMode: 'video',
+    initialTitle: '接近完成但未满',
+    effectivePercent: 100, // e.g. 99.6% rounded to 100%
+    recordPoint: '01:54', // 114s < 120 - 2
+    initialSelectedIndex: 0,
+    treeSpec: [
+      { kind: 'video', title: '接近完成但未满', status: 'progress', progressPct: 99 },
+      { kind: 'video', title: '下一节', status: 'unstarted' },
+    ],
+  });
+  const hook = loadUserscript(env);
+  await env.clock.advanceBy(2000);
+  assert.equal(scene.clicks.length, 0, 'Must NOT skip video whose recordPoint is still short of duration');
   hook.destroy();
 });
 
